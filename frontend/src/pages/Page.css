@@ -1028,6 +1028,67 @@
   gap: 0.5rem;
 }
 
+.limit-help {
+  margin-top: 1rem;
+  padding: 0.9rem;
+  border-radius: 12px;
+  background: rgba(74, 138, 232, 0.08);
+  border: 1px solid rgba(74, 138, 232, 0.35);
+  display: grid;
+  gap: 0.8rem;
+}
+
+.limit-help-title {
+  font-weight: 700;
+  color: #e9e9e9;
+  font-size: 0.9rem;
+}
+
+.limit-help-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.8rem;
+}
+
+.limit-help-inputs label {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: #a6a6a6;
+}
+
+.limit-help-result {
+  display: flex;
+  align-items: flex-end;
+  gap: 2rem;
+  flex-wrap: wrap;
+}
+
+.limit-help-result > div {
+  display: grid;
+  gap: 0.15rem;
+}
+
+.limit-help-result span {
+  font-size: 0.8rem;
+  color: #a6a6a6;
+}
+
+.limit-help-result b {
+  font-size: 1.35rem;
+  color: #efefef;
+  font-variant-numeric: tabular-nums;
+}
+
+.limit-help-result .btn {
+  margin-left: auto;
+}
+
+.limit-help .guardrail-item {
+  width: 100%;
+  box-sizing: border-box;
+}
+
 .guardrail-title {
   font-weight: 700;
   color: #e9e9e9;

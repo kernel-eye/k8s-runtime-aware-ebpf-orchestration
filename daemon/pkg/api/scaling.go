@@ -179,6 +179,15 @@ func handleScalingRuleByID(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, updated)
 }
 
+// handleScalingDecisions explains how each load-aware rule was last judged.
+func handleScalingDecisions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, scaling.Decisions())
+}
+
 func handleScalingDeployments(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -553,10 +562,10 @@ func normalizeScalingUpdates(updates bson.M) (bson.M, error) {
 				return nil, fmt.Errorf("invalid type for %s", key)
 			}
 			updates[key] = i
-		case "enabled":
+		case "enabled", "loadAware":
 			b, ok := val.(bool)
 			if !ok {
-				return nil, fmt.Errorf("invalid type for enabled")
+				return nil, fmt.Errorf("invalid type for %s", key)
 			}
 			updates[key] = b
 		default:

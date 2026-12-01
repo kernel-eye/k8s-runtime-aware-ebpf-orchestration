@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { DeploymentInfo, LatestMetric, MetricType, ScalingRule } from '../types/scaling';
+import type { DeploymentInfo, LatestMetric, MetricType, ScalingDecision, ScalingRule } from '../types/scaling';
+import { api } from '../services/api';
 import { BarList, Panel, Pill } from './ui';
 import { STATUS } from './ui/palette';
 import { RuleTimeline } from './RuleTimeline';
@@ -24,7 +25,18 @@ export const scalingMetricLabel = (m: MetricType) => METRICS.find((x) => x.key =
 export function ScalingSignals({ rules, deployments, latestMetrics, selectedId, onSelect }: Props) {
     const [metric, setMetric] = useState<MetricType>('dns_latency');
     const [, setTick] = useState(0);
+    const [decisions, setDecisions] = useState<Record<string, ScalingDecision>>({});
     const recorded = useRef<unknown>(null);
+    const anyLoadAware = rules.some((r) => r.loadAware);
+
+    useEffect(() => {
+        if (!anyLoadAware) return;
+        let cancelled = false;
+        const load = () => api.getScalingDecisions().then((d) => { if (!cancelled) setDecisions(d); }).catch(() => undefined);
+        void load();
+        const timer = setInterval(load, 3000);
+        return () => { cancelled = true; clearInterval(timer); };
+    }, [anyLoadAware]);
 
     useEffect(() => {
         if (recorded.current === latestMetrics) return;
@@ -61,6 +73,7 @@ export function ScalingSignals({ rules, deployments, latestMetrics, selectedId, 
     const firing = active ? active.enabled && alarms(active, value) : false;
     const met = active ? active.enabled && fires(active, value) : false;
     const events = scalingEvents(points);
+    const why = active?.loadAware && active.enabled ? decisions[active._id] : undefined;
     const dep = active ? deployments[`${active.namespace}/${active.deployment}`] : undefined;
 
     return (
@@ -76,6 +89,12 @@ export function ScalingSignals({ rules, deployments, latestMetrics, selectedId, 
                         <div><span>Replicas</span><b>{events.length > 0 && dep && dep.replicas !== events[0].from && <em>{events[0].from} → </em>}{dep ? dep.replicas : '—'}</b></div>
                         <Pill status={!active.enabled || value === null ? 'idle' : firing ? 'warning' : 'good'}>{!active.enabled ? 'Disabled' : value === null ? 'No data' : firing ? 'Triggered' : met ? 'Scaling down' : 'Within limit'}</Pill>
                     </div>
+                    {why && (
+                        <div className={firing ? 'ke-why hot' : 'ke-why'}>
+                            <b>{why.reason}</b>
+                            <span>{why.pods > 0 && `${why.podsOver} of ${why.pods} pods over the limit`}{why.normalRate > 0 && ` · traffic ${(why.rate / why.normalRate).toFixed(1)}× normal`}</span>
+                        </div>
+                    )}
                     <RuleTimeline calm={active.action === 'scale_down'} points={points} threshold={active.threshold} above={active.operator === '>'} format={fmt(active.metric)} name={active.deployment} />
                 </Panel>
             )}

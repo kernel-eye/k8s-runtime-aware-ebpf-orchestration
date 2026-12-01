@@ -5,6 +5,8 @@ import type { Pod } from '../types/api';
 import { api } from '../services/api';
 import { isLatency, thresholdFromInput, thresholdToInput } from '../lib/scalingUnits';
 import { scalingMetricLabel } from './ScalingSignals';
+import { fmtNs } from '../lib/format';
+import { LIMIT_UNITS, checkLimit, suggestLimit } from '../lib/scalingLimit';
 
 interface NodeScope {
     name: string;
@@ -36,6 +38,11 @@ export function ScalingRuleForm({ initial = {}, nodeScope, onCancel, onSubmit, s
     const [maxReplicas, setMaxReplicas] = useState<number>(initial.maxReplicas ?? 3);
     const [action, setAction] = useState<ScalingAction>(initial.action || 'scale_up');
     const [enabled, setEnabled] = useState<boolean>(initial.enabled ?? true);
+    const [loadAware, setLoadAware] = useState<boolean>(initial._id ? initial.loadAware ?? false : true);
+    const [targetMs, setTargetMs] = useState('500');
+    const [sharePct, setSharePct] = useState('20');
+    const [steps, setSteps] = useState('4');
+    const [normalNs, setNormalNs] = useState<number | null>(null);
     const [submitting, setSubmitting] = useState(false);
     const [loadingNamespaces, setLoadingNamespaces] = useState(false);
     const [loadingDeployments, setLoadingDeployments] = useState(false);
@@ -75,6 +82,10 @@ export function ScalingRuleForm({ initial = {}, nodeScope, onCancel, onSubmit, s
     };
 
     const metricInfo = metricDetails[metric];
+    const limitUnits = LIMIT_UNITS[metric];
+    const canBeLoadAware = (metric === 'dns_latency' || metric === 'rtt') && action === 'scale_up' && operator === '>';
+    const suggested = limitUnits ? suggestLimit(Number(targetMs), Number(sharePct), Number(steps)) : null;
+    const limitCheck = limitUnits && action === 'scale_up' ? checkLimit(threshold / 1e6, normalNs === null ? null : normalNs / 1e6, suggested) : null;
     const safetyChecks = [
         { label: 'Deployment selected', ok: Boolean(namespace && deployment) },
         { label: 'Step >= 1', ok: step >= 1 },
@@ -85,6 +96,25 @@ export function ScalingRuleForm({ initial = {}, nodeScope, onCancel, onSubmit, s
     useEffect(() => {
         setError(null);
     }, [namespace, deployment, metric, operator, threshold, step, minReplicas, maxReplicas, action, enabled]);
+
+    // What the service measures now, as a reference for the limit
+    useEffect(() => {
+        let cancelled = false;
+        setNormalNs(null);
+        if (!namespace || !deployment) return;
+        const load = async () => {
+            try {
+                const list = await api.getLatestMetrics();
+                const m = list.find((x) => x.namespace === namespace && x.deployment === deployment && x.metric === metric);
+                if (!cancelled) setNormalNs(m ? m.value : null);
+            } catch {
+                if (!cancelled) setNormalNs(null);
+            }
+        };
+        void load();
+        const timer = setInterval(load, 5000);
+        return () => { cancelled = true; clearInterval(timer); };
+    }, [namespace, deployment, metric]);
 
     useEffect(() => {
         onTargetChange?.({
@@ -182,7 +212,7 @@ export function ScalingRuleForm({ initial = {}, nodeScope, onCancel, onSubmit, s
         if (v) { setError(v); return; }
         setSubmitting(true);
         try {
-            await onSubmit({ namespace, deployment, metric, operator, threshold, step, minReplicas, maxReplicas, action, enabled });
+            await onSubmit({ namespace, deployment, metric, operator, threshold, step, minReplicas, maxReplicas, action, enabled, loadAware: canBeLoadAware && loadAware });
         } catch (err: any) {
             setError(err?.message || 'Error submitting');
         } finally {
@@ -351,6 +381,23 @@ export function ScalingRuleForm({ initial = {}, nodeScope, onCancel, onSubmit, s
                             <input type="number" min={0} step="any" value={thresholdText} onChange={(e) => setThresholdText(e.target.value)} aria-label={`Threshold in ${isLatency(metric) ? 'milliseconds' : metricInfo.unit}`} />
                         </div>
                     </div>
+
+                    {limitUnits && action === 'scale_up' && (
+                        <div className="limit-help">
+                            <div className="limit-help-title">Work out a meaningful limit</div>
+                            <div className="limit-help-inputs">
+                                <label>Response target (ms)<input type="number" min={1} value={targetMs} onChange={(e) => setTargetMs(e.target.value)} /></label>
+                                <label>{limitUnits.share}<input type="number" min={1} max={100} value={sharePct} onChange={(e) => setSharePct(e.target.value)} /></label>
+                                <label>{limitUnits.steps}<input type="number" min={1} value={steps} onChange={(e) => setSteps(e.target.value)} /></label>
+                            </div>
+                            <div className="limit-help-result">
+                                <div><span>Now</span><b>{normalNs === null ? 'No data' : fmtNs(normalNs)}</b></div>
+                                <div><span>Suggested limit</span><b>{suggested === null ? '—' : `${suggested} ms`}</b></div>
+                                <button type="button" className="btn btn-primary" disabled={suggested === null} onClick={() => suggested !== null && setThresholdText(String(suggested))}>Use this</button>
+                            </div>
+                            {limitCheck && <div className={`guardrail-item ${limitCheck.ok ? 'ok' : 'warn'}`}><span>{limitCheck.text}</span></div>}
+                        </div>
+                    )}
                 </div>
 
                 <div className="form-section">
@@ -394,6 +441,16 @@ export function ScalingRuleForm({ initial = {}, nodeScope, onCancel, onSubmit, s
                             </div>
                             <input type="number" min={1} value={step} onChange={(e) => setStep(Number(e.target.value))} />
                         </div>
+
+                        {canBeLoadAware && (
+                            <div className="form-row">
+                                <label>Match pods to traffic</label>
+                                <div className="toggle-row">
+                                    <input type="checkbox" checked={loadAware} onChange={(e) => setLoadAware(e.target.checked)} aria-label="Match pods to traffic" />
+                                    <span>Add pods only if most pods are slow and traffic is high. Release them when the rest can carry the traffic.</span>
+                                </div>
+                            </div>
+                        )}
                     </div>
                 </div>
 

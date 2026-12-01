@@ -42,14 +42,44 @@ func TestNumericFieldsLocalAndRemote(t *testing.T) {
 
 func TestBreachMustBeSustained(t *testing.T) {
 	b, now := make(breachTracker), time.Now()
-	if b.sustained("r", true, now) || b.sustained("r", true, now.Add(5*time.Second)) {
+	if b.sustained("r", "scale_up", breachHold, now) || b.sustained("r", "scale_up", breachHold, now.Add(5*time.Second)) {
 		t.Fatal("acted before the hold time")
 	}
-	if !b.sustained("r", true, now.Add(breachHold)) {
+	if !b.sustained("r", "scale_up", breachHold, now.Add(breachHold)) {
 		t.Fatal("did not act after the hold time")
 	}
-	b.sustained("r", false, now.Add(breachHold+time.Second))
-	if b.sustained("r", true, now.Add(breachHold+2*time.Second)) {
+	b.sustained("r", "noop", breachHold, now.Add(breachHold+time.Second))
+	if b.sustained("r", "scale_up", breachHold, now.Add(breachHold+2*time.Second)) {
 		t.Fatal("a recovery must restart the hold time")
+	}
+}
+
+func TestChangedActionRestartsHold(t *testing.T) {
+	b, now := make(breachTracker), time.Now()
+	b.sustained("r", "scale_up", breachHold, now)
+	if b.sustained("r", "scale_down", breachHold, now.Add(breachHold)) {
+		t.Fatal("a different action must wait for its own hold time")
+	}
+}
+
+func TestValueAveragesTheWindow(t *testing.T) {
+	p, src, now := newPodValues(), metricSources["dns_latency"], time.Now()
+	total := 0.0
+	var v float64
+	// One event each second, alternating 0 and 100 ms
+	for i := 0; i <= 30; i++ {
+		total += float64(i%2) * 100e6
+		v, _ = p.observe("k", src, map[string]float64{"total_events": float64(i), "total_latency_ns": total}, now.Add(time.Duration(i)*time.Second))
+	}
+	if v < 40e6 || v > 60e6 {
+		t.Fatalf("value %.0f, want about 50 ms", v/1e6)
+	}
+	// A lasting change replaces the old value within the window
+	for i := 31; i <= 42; i++ {
+		total += 200e6
+		v, _ = p.observe("k", src, map[string]float64{"total_events": float64(i), "total_latency_ns": total}, now.Add(time.Duration(i)*time.Second))
+	}
+	if v < 199e6 {
+		t.Fatalf("value %.0f, want 200 ms after the window has passed", v/1e6)
 	}
 }

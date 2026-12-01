@@ -17,6 +17,13 @@ import (
 // podValueMaxAge is how long a pod's value counts as current after its last new event.
 const podValueMaxAge = 20 * time.Second
 
+const (
+	// A value averages the events of this window, so single slow or fast events do not flip it.
+	valueWindow = 10 * time.Second
+	// Event rates are measured over this window.
+	rateWindow = 20 * time.Second
+)
+
 // metricSource says where a rule's metric is found in a pod's cluster-wide telemetry.
 // When total is set, the value is the average over new events. Otherwise it is the
 // field named by value.
@@ -41,6 +48,51 @@ type podState struct {
 	value     float64
 	changedAt time.Time
 	seenAt    time.Time
+	samples   []eventSample
+}
+
+type eventSample struct {
+	at     time.Time
+	events float64
+	total  float64
+}
+
+// rate returns events per second over the recent window.
+func (st *podState) rate() float64 {
+	n := len(st.samples)
+	if n < 2 {
+		return 0
+	}
+	first, last := st.samples[0], st.samples[n-1]
+	secs := last.at.Sub(first.at).Seconds()
+	if secs < 1 {
+		return 0
+	}
+	return (last.events - first.events) / secs
+}
+
+// average returns the mean value of the events seen in the recent window.
+func (st *podState) average(events, total float64, now time.Time) float64 {
+	base := st.samples[0]
+	for _, s := range st.samples {
+		if s.events < events {
+			base = s
+		}
+		if now.Sub(s.at) <= valueWindow {
+			break
+		}
+	}
+	return (total - base.total) / (events - base.events)
+}
+
+func (st *podState) sample(events, total float64, now time.Time) {
+	if n := len(st.samples); n > 0 && now.Sub(st.samples[n-1].at) < time.Second {
+		return
+	}
+	st.samples = append(st.samples, eventSample{now, events, total})
+	for len(st.samples) > 2 && now.Sub(st.samples[0].at) > rateWindow {
+		st.samples = st.samples[1:]
+	}
 }
 
 // podValues derives current per-pod values from lifetime counters.
@@ -65,22 +117,37 @@ func (p *podValues) observe(key string, src metricSource, fields map[string]floa
 	st := p.pods[key]
 	if st == nil || events < st.events || (src.total != "" && total < st.total) {
 		// First sight, or the daemon restarted: this is only a baseline.
-		p.pods[key] = &podState{events: events, total: total, seenAt: now}
+		st = &podState{events: events, total: total, seenAt: now}
+		st.sample(events, total, now)
+		p.pods[key] = st
 		return 0, false
 	}
 	st.seenAt = now
 	if events > st.events {
 		if src.total != "" {
-			st.value = (total - st.total) / (events - st.events)
+			st.value = st.average(events, total, now)
 		} else {
 			st.value = fields[src.value]
 		}
 		st.events, st.total, st.changedAt = events, total, now
 	}
+	st.sample(events, total, now)
 	if st.changedAt.IsZero() || now.Sub(st.changedAt) > podValueMaxAge {
 		return 0, false
 	}
 	return st.value, true
+}
+
+// rate returns a pod's events per second, and whether it covers enough time to rely on.
+func (p *podValues) rate(key string) (float64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.pods[key]
+	if st == nil {
+		return 0, false
+	}
+	n := len(st.samples)
+	return st.rate(), n > 1 && st.samples[n-1].at.Sub(st.samples[0].at) >= rateWindow*3/4
 }
 
 // prune forgets pods that are no longer queried.
@@ -129,32 +196,61 @@ func PodValue(metric, podKey string) (float64, bool) {
 
 // AveragePodValue averages a metric over the pods that have a current value.
 func AveragePodValue(metric string, pods []corev1.Pod) (float64, bool) {
-	var sum float64
-	var count int
+	r, ok := readDeployment(metric, pods)
+	return r.average, ok
+}
+
+// deploymentReading is what a rule is judged on.
+type deploymentReading struct {
+	average float64   // over the pods that have a current value
+	values  []float64 // one per pod that has a current value
+	rate    float64   // events per second, all pods together
+	settled bool      // every pod's rate covers enough time
+}
+
+// over counts the pods whose own value is above the limit.
+func (r deploymentReading) over(limit float64) int {
+	n := 0
+	for _, v := range r.values {
+		if v > limit {
+			n++
+		}
+	}
+	return n
+}
+
+func readDeployment(metric string, pods []corev1.Pod) (deploymentReading, bool) {
+	r := deploymentReading{settled: true}
 	for _, pod := range pods {
 		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
 			continue
 		}
-		if v, ok := PodValue(metric, pod.Namespace+"/"+pod.Name); ok {
-			sum += v
-			count++
+		key := pod.Namespace + "/" + pod.Name
+		v, ok := PodValue(metric, key)
+		rate, settled := currentPodValues.rate(metric + "|" + key)
+		r.rate += rate
+		r.settled = r.settled && settled
+		if ok {
+			r.values = append(r.values, v)
+			r.average += v
 		}
 	}
-	if count == 0 {
-		return 0, false
+	if len(r.values) == 0 {
+		return r, false
 	}
-	return sum / float64(count), true
+	r.average /= float64(len(r.values))
+	return r, true
 }
 
-// GetDeploymentMetricValue returns the metric averaged over a deployment's pods on all
-// nodes. There is deliberately no node-level fallback: another workload's traffic must
+// readRule reads a rule's metric from its deployment's pods on all nodes. There is deliberately no node-level fallback: another workload's traffic must
 // not scale this deployment.
-func GetDeploymentMetricValue(k8sClient *kubernetes.Clientset, rule ScalingRule) (float64, error) {
+func readRule(k8sClient *kubernetes.Clientset, rule ScalingRule) (deploymentReading, error) {
+	var none deploymentReading
 	if k8sClient == nil {
-		return 0, fmt.Errorf("k8s client not initialized")
+		return none, fmt.Errorf("k8s client not initialized")
 	}
 	if _, ok := metricSources[rule.Metric]; !ok {
-		return 0, fmt.Errorf("unknown metric: %s", rule.Metric)
+		return none, fmt.Errorf("unknown metric: %s", rule.Metric)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -164,10 +260,10 @@ func GetDeploymentMetricValue(k8sClient *kubernetes.Clientset, rule ScalingRule)
 		Deployments(rule.Namespace).
 		Get(ctx, rule.Deployment, metav1.GetOptions{})
 	if err != nil {
-		return 0, err
+		return none, err
 	}
 	if len(dep.Spec.Selector.MatchLabels) == 0 {
-		return 0, fmt.Errorf("deployment selector is empty")
+		return none, fmt.Errorf("deployment selector is empty")
 	}
 
 	selector := labels.SelectorFromSet(dep.Spec.Selector.MatchLabels).String()
@@ -175,12 +271,12 @@ func GetDeploymentMetricValue(k8sClient *kubernetes.Clientset, rule ScalingRule)
 		LabelSelector: selector,
 	})
 	if err != nil {
-		return 0, err
+		return none, err
 	}
 
-	value, ok := AveragePodValue(rule.Metric, pods.Items)
+	reading, ok := readDeployment(rule.Metric, pods.Items)
 	if !ok {
-		return 0, fmt.Errorf("no current %s values for deployment pods", rule.Metric)
+		return none, fmt.Errorf("no current %s values for deployment pods", rule.Metric)
 	}
-	return value, nil
+	return reading, nil
 }

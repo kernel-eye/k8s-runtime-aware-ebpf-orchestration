@@ -359,6 +359,10 @@
 .ke-rt-head b em { font-style: normal; color: var(--ke-text-3); }
 .ke-rt-head b.hot { color: var(--ke-warn-t); }
 .console .ke-rt-head .ke-pill { margin-left: auto; }
+.ke-why { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin: 0 0 12px; padding: 9px 13px; border: 1px solid var(--ke-line-2); border-left: 3px solid var(--ke-bar); border-radius: 6px; font-size: 14px; }
+.ke-why.hot { border-left-color: var(--ke-warn); }
+.ke-why b { font-weight: 600; color: var(--ke-text); }
+.ke-why span { color: var(--ke-text-3); font-size: 13px; }
 .ke-rt-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .ke-rt-grid { stroke: #222; }
 .ke-rt-threshold { stroke: var(--ke-text-2); stroke-width: 1.5; stroke-dasharray: 5 4; }

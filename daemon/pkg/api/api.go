@@ -159,6 +159,7 @@ func StartServer() {
    http.HandleFunc("/api/scaling/namespaces", corsMiddleware(handleScalingNamespaces))
    http.HandleFunc("/api/scaling/metrics/latest", corsMiddleware(handleScalingLatestMetrics))
    http.HandleFunc("/api/scaling/pods", corsMiddleware(handleScalingPods))
+	http.HandleFunc("/api/scaling/decisions", corsMiddleware(handleScalingDecisions))
 
    // Metrics configuration endpoints
    http.HandleFunc("/api/metrics-config", corsMiddleware(handleMetricsConfig))

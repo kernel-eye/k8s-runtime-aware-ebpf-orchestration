@@ -14,11 +14,25 @@ export interface ScalingRule {
     maxReplicas: number;
     step: number;
     action?: ScalingAction;
+    /** Scale up only for extra load that most pods feel; release pods when the rest can carry it. */
+    loadAware?: boolean;
+    podCapacity?: number;
     lastAction?: string;
     lastActionAt?: string;
     lastValue?: number;
     lastFrom?: number;
     lastTo?: number;
+}
+
+/** Why a load-aware rule was last judged the way it was. */
+export interface ScalingDecision {
+    reason: string;
+    podsOver: number;
+    pods: number;
+    rate: number;
+    normalRate: number;
+    safeRate: number;
+    at: string;
 }
 
 export interface LatestMetric {
