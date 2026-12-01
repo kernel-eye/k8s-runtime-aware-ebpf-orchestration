@@ -265,7 +265,8 @@ export function NetworkTopology() {
         }
         if (!source.length) return;
 
-        const { w, h } = canvasDims;
+        const w = canvasDims.w;
+        const h = canvasDims.h - 36; // leave room for the legend
         const cols = Math.max(1, Math.min(source.length, Math.round(Math.sqrt((source.length * w) / (h * 0.75)))));
         const rows = Math.ceil(source.length / cols);
         const cellW = w / cols;

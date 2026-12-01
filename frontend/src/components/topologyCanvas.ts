@@ -16,6 +16,7 @@ interface Scene {
 
 const FONT = '"Geist Variable", system-ui, sans-serif';
 const R = 19;
+const ZONE_RADIUS = 8;
 
 export function stepTopology(pods: PodNode[], zones: Zone[], dragId: string | null) {
     const n = pods.length;
@@ -55,11 +56,8 @@ export function stepTopology(pods: PodNode[], zones: Zone[], dragId: string | nu
         // Keep pods, including their labels, inside their node.
         const rx = Math.max(30, z.rx - 46);
         const ry = Math.max(30, z.ry - 56);
-        const k = Math.hypot((p.x - z.cx) / rx, (p.y - z.cy) / ry);
-        if (k > 1) {
-            p.x = z.cx + (p.x - z.cx) / k;
-            p.y = z.cy + (p.y - z.cy) / k;
-        }
+        p.x = Math.max(z.cx - rx, Math.min(z.cx + rx, p.x));
+        p.y = Math.max(z.cy - ry, Math.min(z.cy + ry, p.y));
     });
 }
 
@@ -100,16 +98,18 @@ export function drawTopology(ctx: CanvasRenderingContext2D, all: PodNode[], zone
         const c = NODE_ZONE_COLORS[Math.max(0, z.color) % NODE_ZONE_COLORS.length];
         ctx.save();
         ctx.beginPath();
-        ctx.ellipse(z.cx, z.cy, z.rx, z.ry, 0, 0, Math.PI * 2);
+        ctx.roundRect(z.cx - z.rx, z.cy - z.ry, z.rx * 2, z.ry * 2, ZONE_RADIUS);
         ctx.fillStyle = c.fill;
         ctx.fill();
         ctx.strokeStyle = c.stroke;
         ctx.lineWidth = 2;
         ctx.stroke();
         if (!scene.isPaused) {
-            const a = (now / 5200 + i * 0.33) * Math.PI * 2;
-            ctx.beginPath();
-            ctx.ellipse(z.cx, z.cy, z.rx, z.ry, 0, a, a + 0.5);
+            // One dash travelling around the outline
+            const perimeter = 4 * (z.rx + z.ry) - (8 - 2 * Math.PI) * ZONE_RADIUS;
+            const light = perimeter * 0.08;
+            ctx.setLineDash([light, perimeter - light]);
+            ctx.lineDashOffset = -((now / 5200 + i * 0.33) % 1) * perimeter;
             ctx.strokeStyle = c.label;
             ctx.lineWidth = 3;
             ctx.lineCap = 'round';
@@ -150,7 +150,13 @@ export function drawTopology(ctx: CanvasRenderingContext2D, all: PodNode[], zone
         const cx = list.reduce((s, p) => s + p.x, 0) / list.length;
         const cy = list.reduce((s, p) => s + p.y, 0) / list.length;
         const r = Math.max(...list.map((p) => Math.hypot(p.x - cx, p.y - cy))) + 42;
+        const zone = zones[list[0].zone ?? -1];
         ctx.save();
+        if (zone) {
+            ctx.beginPath();
+            ctx.roundRect(zone.cx - zone.rx, zone.cy - zone.ry, zone.rx * 2, zone.ry * 2, ZONE_RADIUS);
+            ctx.clip();
+        }
         ctx.beginPath();
         ctx.arc(cx, cy, r, 0, Math.PI * 2);
         ctx.fillStyle = c.fill;
