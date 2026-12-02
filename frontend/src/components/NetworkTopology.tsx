@@ -2,10 +2,15 @@ import { useState, useEffect, useRef, useMemo } from 'react';
 import { useMetrics } from '../hooks/useMetrics';
 import { api, API_BASE } from '../services/api';
 import { topologyWebSocket } from '../services/websocket';
+import { RecentPodTracker, podHealth } from '../utils/recentPodMetrics';
+import {
+    layoutTopology, fitCamera, zoomAt, NODE_GAP, NS_HEADER_H,
+    type Camera, type LayoutNodeInfo, type Rect,
+} from '../utils/topologyLayout';
 import { 
-    FiRefreshCw, FiTrash2, FiX, FiCheckCircle, 
+    FiTrash2, FiX, FiCheckCircle, 
     FiAlertCircle, FiTerminal, FiRotateCw, FiZap,
-    FiServer, FiGlobe
+    FiServer, FiGlobe, FiZoomIn, FiZoomOut, FiMaximize
 } from 'react-icons/fi';
 import './NetworkTopology.css';
 
@@ -25,18 +30,61 @@ const NS_PALETTE = [
     { fill: 'rgba(236,72,153,0.07)', stroke: 'rgba(236,72,153,0.30)', label: 'rgba(249,168,212,0.75)' },
 ];
 
+const HEALTH_STYLE = {
+    good:     { fill: 'rgba(30,58,95,0.92)',  stroke: 'rgba(96,165,250,0.60)',  accent: '#60a5fa', label: 'Healthy' },
+    warning:  { fill: 'rgba(82,58,14,0.92)',  stroke: 'rgba(251,191,36,0.80)',  accent: '#fbbf24', label: 'Warning' },
+    critical: { fill: 'rgba(88,24,28,0.95)',  stroke: 'rgba(248,113,113,0.95)', accent: '#f87171', label: 'Critical' },
+};
+
+const FONT = 'system-ui, sans-serif';
+
+function boxPath(ctx: CanvasRenderingContext2D, r: Rect, radius: number, grow = 0) {
+    ctx.beginPath();
+    ctx.roundRect(r.x - grow, r.y - grow, r.w + grow * 2, r.h + grow * 2, radius + grow);
+}
+
+// Shorten in the middle so the unique suffix of a pod name stays visible
+function fitText(ctx: CanvasRenderingContext2D, text: string, maxW: number) {
+    if (ctx.measureText(text).width <= maxW) return text;
+    for (let keep = text.length - 1; keep > 2; keep--) {
+        const tail = Math.min(5, Math.floor(keep / 2));
+        const short = `${text.slice(0, keep - tail)}…${text.slice(text.length - tail)}`;
+        if (ctx.measureText(short).width <= maxW) return short;
+    }
+    return '…';
+}
+
+// Right-angled connector between two boxes; returns its points
+function elbow(a: Rect, b: Rect): [number, number][] {
+    const aCx = a.x + a.w / 2, aCy = a.y + a.h / 2;
+    const bCx = b.x + b.w / 2, bCy = b.y + b.h / 2;
+    if (a.x + a.w <= b.x || b.x + b.w <= a.x) {
+        const right = a.x + a.w <= b.x;
+        const x1 = right ? a.x + a.w : a.x;
+        const x2 = right ? b.x : b.x + b.w;
+        const mid = (x1 + x2) / 2;
+        return [[x1, aCy], [mid, aCy], [mid, bCy], [x2, bCy]];
+    }
+    const down = aCy <= bCy;
+    const y1 = down ? a.y + a.h : a.y;
+    const y2 = down ? b.y : b.y + b.h;
+    const mid = (y1 + y2) / 2;
+    return [[aCx, y1], [aCx, mid], [bCx, mid], [bCx, y2]];
+}
+
+function strokePoints(ctx: CanvasRenderingContext2D, points: [number, number][]) {
+    ctx.beginPath();
+    points.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+    ctx.stroke();
+}
+
 interface PodNode {
     id: string;
     name: string;
     namespace: string;
     node?: string;
-    x: number;
-    y: number;
-    vx: number;
-    vy: number;
     health: 'good' | 'warning' | 'critical';
     connections: number;
-    isDragging?: boolean;
     metrics: {
         dns_latency?: number;
         tcp_retransmissions?: number;
@@ -71,7 +119,7 @@ interface MigrationSuggestion {
 export function NetworkTopology() {
     // Find node key from selected node name using useMetrics to get availableNodes
     // We need to call useMetrics to get availableNodes, but we'll use a separate call for metrics
-    const { availableNodes } = useMetrics(3000, null);
+    const { availableNodes, clusterMetrics } = useMetrics(3000, null);
     
     // Get selected node key from localStorage (sync with Dashboard)
     const [selectedNodeKey, setSelectedNodeKey] = useState<string | null>(() => {
@@ -95,40 +143,32 @@ export function NetworkTopology() {
     const { metrics: displayMetrics } = useMetrics(3000, selectedNodeKey);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const containerRef = useRef<HTMLDivElement>(null);
-    const canvasDimsRef = useRef({ w: 1200, h: 700 });
     const [canvasDims, setCanvasDims] = useState({ w: 1200, h: 700 });
     const [pods, setPods] = useState<PodNode[]>([]);
     const [connections, setConnections] = useState<Connection[]>([]);
     const [realConnections] = useState<any[]>([]);
     const [selectedPod, setSelectedPod] = useState<PodNode | null>(null);
-    const [draggedPod, setDraggedPod] = useState<PodNode | null>(null);
-    const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
-    const [isPaused, setIsPaused] = useState(false);
+    const [showNamespaceLinks, setShowNamespaceLinks] = useState(false);
+    const trackerRef = useRef(new RecentPodTracker());
+    const recordedRef = useRef<Record<string, unknown>>({});
     const [showMigrationAdvisor, setShowMigrationAdvisor] = useState(false);
     const [showThresholdPanel, setShowThresholdPanel] = useState(false);
     const [viewMode, setViewMode] = useState<'node' | 'cluster'>('cluster');
     const [migrationSuggestions, setMigrationSuggestions] = useState<MigrationSuggestion[]>([]);
     const [podLogs, setPodLogs] = useState<{pod: string, logs: string} | null>(null);
     const [actionResult, setActionResult] = useState<{type: 'success' | 'error', message: string} | null>(null);
-    const [selectedPodMetrics, setSelectedPodMetrics] = useState<any>(null);
     const [loadingLogs, setLoadingLogs] = useState<{[key: string]: boolean}>({});
     const [clusterTopology, setClusterTopology] = useState<any>(null);
-    const animationRef = useRef<number>();
 
-    // Resize canvas to fill its container responsively
+    // Track the space available to the diagram
     useEffect(() => {
         const frame = containerRef.current;
-        const canvas = canvasRef.current;
-        if (!frame || !canvas) return;
+        if (!frame) return;
 
         const observer = new ResizeObserver(entries => {
             for (const entry of entries) {
-                const { width, height } = entry.contentRect;
-                const w = Math.max(400, Math.floor(width));
-                const h = Math.max(300, Math.floor(height));
-                canvas.width = w;
-                canvas.height = h;
-                canvasDimsRef.current = { w, h };
+                const w = Math.max(400, Math.floor(entry.contentRect.width));
+                const h = Math.max(300, Math.floor(entry.contentRect.height));
                 setCanvasDims({ w, h });
             }
         });
@@ -220,44 +260,52 @@ export function NetworkTopology() {
     // For now, realConnections will remain empty until backend adds websocket support
     // TODO: Add connections to websocket broadcaster in backend (daemon/pkg/api/websocket.go)
 
+    // Health and metrics for one pod, as measured by the node it runs on
+    const recentPodState = (nodeName: string | undefined, podKey: string) => {
+        const recent = trackerRef.current.get(nodeName || '', podKey, Date.now());
+        return {
+            health: podHealth(recent),
+            metrics: {
+                dns_latency: recent.dnsLatencyUs,
+                tcp_retransmissions: recent.retransmissions,
+                packet_loss: recent.packetLoss,
+            },
+        };
+    };
+
+    // Record live metrics from every node. Must run before the effects that build pods.
+    useEffect(() => {
+        const now = Date.now();
+        Object.entries(clusterMetrics).forEach(([key, data]) => {
+            if (recordedRef.current[key] === data) return;
+            recordedRef.current[key] = data;
+            trackerRef.current.record(data.node_name || key, data.pods, now);
+        });
+
+        // Recolour existing pods with the latest state
+        setPods(prev => prev.map(pod => {
+            const state = recentPodState(pod.node, pod.id);
+            return { ...pod, health: state.health, metrics: { ...pod.metrics, ...state.metrics } };
+        }));
+    }, [clusterMetrics]);
+
     // Build cluster-wide pod nodes (cluster view)
     useEffect(() => {
         if (viewMode !== 'cluster') return;
         if (!clusterTopology?.nodes?.length) return;
 
-        const nodes: any[] = clusterTopology.nodes;
-        const cols = Math.ceil(Math.sqrt(nodes.length));
-        const rows = Math.ceil(nodes.length / cols);
         const newPods: PodNode[] = [];
-        const { w: cW, h: cH } = canvasDimsRef.current;
-        const pad = 40;
-
-        nodes.forEach((node: any, nodeIdx: number) => {
-            const col = nodeIdx % cols;
-            const row = Math.floor(nodeIdx / cols);
-            const cellW = (cW - pad * 2) / cols;
-            const cellH = (cH - pad * 2) / rows;
-            const nodeCx = pad + cellW * col + cellW / 2;
-            const nodeCy = pad + cellH * row + cellH / 2;
-
-            const nodePods: any[] = node.pods || [];
-            nodePods.forEach((pod: any, podIdx: number) => {
-                const podAngle = (podIdx / Math.max(nodePods.length, 1)) * Math.PI * 2 - Math.PI / 2;
-                const podR = Math.min(75, Math.max(35, nodePods.length * 6));
-                const podKey = `${pod.namespace || 'default'}/${pod.name}`;
-                const existingPod = pods.find(p => p.id === podKey);
-
+        clusterTopology.nodes.forEach((node: any) => {
+            (node.pods || []).forEach((pod: any) => {
+                const namespace = pod.namespace || 'default';
+                const podKey = `${namespace}/${pod.name}`;
                 newPods.push({
                     id: podKey,
                     name: pod.name,
-                    namespace: pod.namespace || 'default',
+                    namespace,
                     node: node.name,
-                    x: existingPod?.x ?? (nodeCx + podR * Math.cos(podAngle)),
-                    y: existingPod?.y ?? (nodeCy + podR * Math.sin(podAngle)),
-                    vx: 0, vy: 0,
-                    health: 'good',
+                    ...recentPodState(node.name, podKey),
                     connections: 0,
-                    metrics: { dns_latency: 0, tcp_retransmissions: 0, packet_loss: 0, events: 0 },
                 });
             });
         });
@@ -265,7 +313,7 @@ export function NetworkTopology() {
         setPods(newPods);
         setConnections([]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [viewMode, clusterTopology, canvasDims]);
+    }, [viewMode, clusterTopology]);
 
     // Build pod nodes (node view)
     useEffect(() => {
@@ -273,42 +321,29 @@ export function NetworkTopology() {
         if (!displayMetrics?.pods) return;
 
         const newPods: PodNode[] = [];
-        const podEntries = Object.entries(displayMetrics.pods);
+        // The daemon keeps metrics of terminated pods; show only pods that still exist
+        const topologyNode = clusterTopology?.nodes?.find((n: any) => n.name === displayMetrics.node_name);
+        const livePodKeys = topologyNode
+            ? new Set((topologyNode.pods || []).map((p: any) => `${p.namespace || 'default'}/${p.name}`))
+            : null;
+        const podEntries = Object.entries(displayMetrics.pods)
+            .filter(([podKey]) => !livePodKeys || livePodKeys.has(podKey));
 
-        podEntries.forEach(([podKey, podData]: [string, any], index) => {
+        podEntries.forEach(([podKey, podData]: [string, any]) => {
             const [namespace, name] = podKey.split('/');
-            const angle = (index / podEntries.length) * Math.PI * 2;
-            const radius = 200;
-            
             const dnsMetrics = podData.dns_latency;
             const tcpMetrics = podData.tcp_metrics;
-            
-            let health: 'good' | 'warning' | 'critical' = 'good';
-            const latency = dnsMetrics?.avg_latency_us || 0;
-            
-            if (latency > 10000 || (tcpMetrics?.retransmissions || 0) > 5 || (tcpMetrics?.packet_loss || 0) > 3) {
-                health = 'critical';
-            } else if (latency > 5000 || (tcpMetrics?.retransmissions || 0) > 1 || (tcpMetrics?.packet_loss || 0) > 1) {
-                health = 'warning';
-            }
+            const state = recentPodState(displayMetrics.node_name, podKey);
 
-            // Check if pod already exists (preserve position)
-            const existingPod = pods.find(p => p.id === podKey);
-            
             newPods.push({
                 id: podKey,
                 name,
                 namespace,
-                x: existingPod?.x || (600 + Math.cos(angle) * radius),
-                y: existingPod?.y || (350 + Math.sin(angle) * radius),
-                vx: 0,
-                vy: 0,
-                health,
+                node: displayMetrics.node_name,
+                health: state.health,
                 connections: 0,
                 metrics: {
-                    dns_latency: latency,
-                    tcp_retransmissions: tcpMetrics?.retransmissions || 0,
-                    packet_loss: tcpMetrics?.packet_loss || 0,
+                    ...state.metrics,
                     events: (dnsMetrics?.total_events || 0) + (tcpMetrics?.total_events || 0)
                 }
             });
@@ -351,7 +386,7 @@ export function NetworkTopology() {
         setPods(newPods);
         setConnections(newConnections);
 
-    }, [viewMode, displayMetrics, realConnections]);
+    }, [viewMode, displayMetrics, realConnections, clusterTopology]);
 
     // Analyze metrics for pod recommendations
     useEffect(() => {
@@ -372,7 +407,7 @@ export function NetworkTopology() {
             let aiSuggestion = '';
             let action = '';
 
-            const dnsLatency = dnsMetrics?.avg_latency_us || 0;
+            const dnsLatency = (dnsMetrics?.avg_latency_ns || 0) / 1000;
             const tcpRetrans = tcpMetrics?.retransmissions || 0;
             const packetLoss = tcpMetrics?.packet_loss || 0;
             const cpuLatency = schedMetrics?.avg_runqueue_latency_us || 0;
@@ -466,483 +501,305 @@ export function NetworkTopology() {
 
     }, [displayMetrics, thresholds]);
 
-    // Physics simulation for force-directed layout
+    // Architecture layout: node box > namespace box > pod tile
+    const layout = useMemo(() => {
+        const topologyNodes: LayoutNodeInfo[] = clusterTopology?.nodes ?? [];
+        const names = viewMode === 'cluster'
+            ? topologyNodes.map(n => n.name)
+            : [...new Set(pods.map(p => p.node || ''))];
+        const nodes = names.map(name => topologyNodes.find(n => n.name === name) ?? { name });
+        return layoutTopology(nodes, pods);
+    }, [pods, clusterTopology, viewMode]);
+
+    // Pan / zoom camera over the diagram. It fits the whole cluster until the
+    // user pans or zooms, then stays where they left it.
+    const [camera, setCamera] = useState<Camera>({ x: 0, y: 0, k: 1 });
+    const userMovedRef = useRef(false);
+    const dragRef = useRef<{ x: number; y: number; camX: number; camY: number; moved: boolean } | null>(null);
+    const canvasHeight = canvasDims.h;
+
+    const fitToView = () => {
+        userMovedRef.current = false;
+        setCamera(fitCamera(layout, canvasDims.w, canvasDims.h));
+    };
+
+    // A new view (cluster vs single node) always starts fitted
+    useEffect(() => { userMovedRef.current = false; }, [viewMode, selectedNodeKey]);
+
+    // Refit when the cluster shape or the frame changes, unless the user has taken over
+    const layoutKey = `${viewMode}|${layout.nodes.map(n => `${n.node.name}:${n.podCount}`).join(',')}`;
     useEffect(() => {
-        if (isPaused || draggedPod) return;
+        if (!userMovedRef.current) setCamera(fitCamera(layout, canvasDims.w, canvasDims.h));
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [layoutKey, canvasDims.w, canvasDims.h]);
 
-        const animate = () => {
-            setPods(prevPods => {
-                const updatedPods = [...prevPods];
+    const zoomBy = (factor: number) => {
+        userMovedRef.current = true;
+        setCamera(c => zoomAt(c, factor, canvasDims.w / 2, canvasDims.h / 2));
+    };
 
-                updatedPods.forEach(pod => {
-                    // Center attraction force (reduced)
-                    const centerX = canvasDimsRef.current.w / 2;
-                    const centerY = canvasDimsRef.current.h / 2;
-                    const dx = centerX - pod.x;
-                    const dy = centerY - pod.y;
-                    pod.vx += dx * 0.00005; // Reduced from 0.0002
-                    pod.vy += dy * 0.00005;
-
-                    // Repulsion between pods
-                    updatedPods.forEach(other => {
-                        if (pod.id === other.id) return;
-                        const dx = other.x - pod.x;
-                        const dy = other.y - pod.y;
-                        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-                        if (dist < 90) {
-                            const force = (90 - dist) / dist * 0.18;
-                            pod.vx -= dx * force;
-                            pod.vy -= dy * force;
-                        }
-                    });
-
-                    // Connection spring forces (reduced)
-                    connections.forEach(conn => {
-                        if (conn.source === pod.id) {
-                            const target = updatedPods.find(p => p.id === conn.target);
-                            if (target) {
-                                const dx = target.x - pod.x;
-                                const dy = target.y - pod.y;
-                                const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-                                const optimalDist = 200; // Increased from 180
-                                const force = (dist - optimalDist) / dist * 0.003; // Reduced from 0.01
-                                pod.vx += dx * force;
-                                pod.vy += dy * force;
-                            }
-                        }
-                    });
-
-                    // Apply velocity with stronger damping (slower movement)
-                    pod.x += pod.vx;
-                    pod.y += pod.vy;
-                    pod.vx *= 0.92; // Increased damping from 0.85
-                    pod.vy *= 0.92;
-
-                    // Keep in bounds
-                    const { w: bW, h: bH } = canvasDimsRef.current;
-                    pod.x = Math.max(40, Math.min(bW - 40, pod.x));
-                    pod.y = Math.max(40, Math.min(bH - 40, pod.y));
-                });
-
-                return updatedPods;
-            });
-
-            animationRef.current = requestAnimationFrame(animate);
+    // Wheel zooms around the cursor; needs a non-passive listener to stop page scroll
+    useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const onWheel = (e: WheelEvent) => {
+            e.preventDefault();
+            const rect = canvas.getBoundingClientRect();
+            userMovedRef.current = true;
+            if (e.ctrlKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+                // Trackpad pinch arrives as ctrl+wheel with small deltas
+                const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015));
+                setCamera(c => zoomAt(c, factor, e.clientX - rect.left, e.clientY - rect.top));
+            } else {
+                setCamera(c => ({ ...c, x: c.x - e.deltaX }));
+            }
         };
-
-        animationRef.current = requestAnimationFrame(animate);
-        return () => {
-            if (animationRef.current) cancelAnimationFrame(animationRef.current);
-        };
-    }, [isPaused, draggedPod, connections]);
+        canvas.addEventListener('wheel', onWheel, { passive: false });
+        return () => canvas.removeEventListener('wheel', onWheel);
+    }, []);
 
     // Canvas drawing
     useEffect(() => {
         const canvas = canvasRef.current;
-        if (!canvas) return;
+        const ctx = canvas?.getContext('2d');
+        if (!canvas || !ctx) return;
 
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.round(canvasDims.w * dpr);
+        canvas.height = Math.round(canvasHeight * dpr);
+
+        const nsBoxes = layout.nodes.flatMap(n => n.namespaces);
+        const tiles = nsBoxes.flatMap(b => b.tiles);
+        const tileById = new Map(tiles.map(t => [t.pod.id, t]));
+        const hasCritical = tiles.some(t => t.pod.health === 'critical');
+        let frame = 0;
 
         const draw = () => {
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, canvasDims.w, canvasHeight);
+            ctx.setTransform(dpr * camera.k, 0, 0, dpr * camera.k, dpr * camera.x, dpr * camera.y);
+            // Level of detail: drop secondary text when it would be unreadable
+            const showDetail = camera.k >= 0.55;
+            const showText = camera.k >= 0.3;
+            ctx.textBaseline = 'middle';
+            ctx.textAlign = 'left';
 
-            // ── 0. Node zone backgrounds (cluster view) ─────────────────────
-            if (viewMode === 'cluster' && clusterTopology?.nodes) {
-                (clusterTopology.nodes as any[]).forEach((node: any, nodeIdx: number) => {
-                    const podKeys = new Set(
-                        (node.pods || []).map((p: any) => `${p.namespace || 'default'}/${p.name}`)
-                    );
-                    const zonePods = pods.filter(p => podKeys.has(p.id));
-                    if (zonePods.length === 0) return;
+            // ── 1. Nodes ────────────────────────────────────────────────────
+            layout.nodes.forEach((box, i) => {
+                const c = NODE_ZONE_COLORS[i % NODE_ZONE_COLORS.length];
+                boxPath(ctx, box, 6);
+                ctx.fillStyle = c.fill;
+                ctx.fill();
+                ctx.strokeStyle = c.stroke;
+                ctx.lineWidth = 2;
+                ctx.stroke();
 
-                    const cx = zonePods.reduce((s, p) => s + p.x, 0) / zonePods.length;
-                    const cy = zonePods.reduce((s, p) => s + p.y, 0) / zonePods.length;
-                    const maxR = Math.max(50, ...zonePods.map(p => Math.hypot(p.x - cx, p.y - cy))) + 52;
-                    const c = NODE_ZONE_COLORS[nodeIdx % NODE_ZONE_COLORS.length];
+                const right = box.x + box.w - 14;
+                const count = `${box.podCount} ${box.podCount === 1 ? 'pod' : 'pods'}`;
+                ctx.font = `11px ${FONT}`;
+                ctx.fillStyle = c.label;
+                ctx.textAlign = 'right';
+                ctx.fillText(count, right, box.y + 16);
+                ctx.textAlign = 'left';
 
+                const nameW = box.w - 40 - ctx.measureText(count).width;
+                ctx.font = `bold 13px ${FONT}`;
+                ctx.fillText(fitText(ctx, box.node.name || `Node ${i + 1}`, nameW), box.x + 14, box.y + 16);
+
+                const detail = [box.node.role, box.node.ip].filter(Boolean).join(' · ');
+                if (detail) {
+                    ctx.font = `10px ${FONT}`;
+                    ctx.fillStyle = c.label.replace('0.95)', '0.65)');
+                    ctx.fillText(fitText(ctx, detail, box.w - 28), box.x + 14, box.y + 32);
+                }
+                if (box.podCount === 0) {
+                    ctx.font = `11px ${FONT}`;
+                    ctx.fillStyle = 'rgba(148,163,184,0.7)';
+                    ctx.fillText('No pods on this node', box.x + 14, box.y + 62);
+                }
+            });
+
+            // ── 2. Same namespace on different nodes (optional) ─────────────
+            if (showNamespaceLinks) {
+                Object.entries(namespaceColorMap).forEach(([ns, colors], nsIdx) => {
+                    const boxes = layout.nodes.flatMap(node => node.namespaces
+                        .filter(b => b.namespace === ns)
+                        .map(b => ({ nodeX: node.x, rect: { x: b.x, y: b.y - 6, w: b.w, h: 0 } })));
+                    // Links run in the gap above a box, so end them with a short drop onto its top edge
+                    const drop = (r: Rect, [x, y]: [number, number]): [number, number][] => {
+                        const inX = x + (x < r.x + r.w / 2 ? 12 : -12);
+                        return [[inX, y + 6], [inX, y]];
+                    };
+                    // Separate parallel lines so namespaces do not overlap in the gutter
+                    const shift = ((nsIdx % 7) - 3) * (NODE_GAP / 10);
                     ctx.save();
-                    ctx.beginPath();
-                    ctx.arc(cx, cy, maxR, 0, Math.PI * 2);
-                    ctx.fillStyle = c.fill;
-                    ctx.fill();
-                    ctx.strokeStyle = c.stroke;
-                    ctx.lineWidth = 2.5;
-                    ctx.stroke();
-
-                    // Node name
-                    ctx.font = 'bold 11px system-ui, sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.fillStyle = c.label;
-                    ctx.fillText(node.name || `Node ${nodeIdx + 1}`, cx, cy - maxR + 14);
-                    // IP
-                    if (node.ip) {
-                        ctx.font = '9px system-ui, sans-serif';
-                        ctx.fillStyle = c.label.replace('0.95)', '0.6)');
-                        ctx.fillText(node.ip, cx, cy - maxR + 25);
-                    }
+                    ctx.strokeStyle = colors.stroke.replace('0.30)', '0.75)');
+                    ctx.lineWidth = 1.5;
+                    ctx.setLineDash([5, 4]);
+                    boxes.slice(1).forEach((to, i) => {
+                        const from = boxes[i];
+                        let points: [number, number][];
+                        if (from.nodeX === to.nodeX) {
+                            // Stacked nodes: run down the margin, clear of the pods
+                            const x = from.nodeX - 10;
+                            points = [[from.rect.x, from.rect.y], [x, from.rect.y], [x, to.rect.y], [to.rect.x, to.rect.y]];
+                        } else {
+                            points = elbow(from.rect, to.rect);
+                        }
+                        points[1][0] += shift;
+                        points[2][0] += shift;
+                        strokePoints(ctx, [
+                            ...drop(from.rect, points[0]),
+                            ...points,
+                            ...drop(to.rect, points[3]).reverse(),
+                        ]);
+                    });
                     ctx.restore();
                 });
             }
 
-            // ── 1. Namespace group backgrounds ──────────────────────────────
-            const nsSet = [...new Set(pods.map(p => p.namespace))];
-            nsSet.forEach(ns => {
-                const nsPods = pods.filter(p => p.namespace === ns);
-                if (nsPods.length === 0) return;
-                const colors = namespaceColorMap[ns];
+            // ── 3. Namespaces ───────────────────────────────────────────────
+            nsBoxes.forEach(box => {
+                const colors = namespaceColorMap[box.namespace];
                 if (!colors) return;
-
-                const cx = nsPods.reduce((s, p) => s + p.x, 0) / nsPods.length;
-                const cy = nsPods.reduce((s, p) => s + p.y, 0) / nsPods.length;
-                const maxR = Math.max(40, ...nsPods.map(p => Math.hypot(p.x - cx, p.y - cy))) + 44;
-
                 ctx.save();
-                ctx.beginPath();
-                ctx.arc(cx, cy, maxR, 0, Math.PI * 2);
+                boxPath(ctx, box, 4);
                 ctx.fillStyle = colors.fill;
                 ctx.fill();
                 ctx.strokeStyle = colors.stroke;
-                ctx.lineWidth = 1.5;
-                ctx.setLineDash([6, 4]);
+                ctx.lineWidth = 1;
+                ctx.setLineDash([5, 4]);
                 ctx.stroke();
-                ctx.setLineDash([]);
-
-                // Namespace label pinned to top of circle
-                ctx.font = 'bold 10px system-ui, sans-serif';
-                ctx.textAlign = 'center';
-                ctx.fillStyle = colors.label;
-                ctx.fillText(ns, cx, cy - maxR + 13);
                 ctx.restore();
+
+                ctx.font = `bold 10px ${FONT}`;
+                ctx.fillStyle = colors.label;
+                ctx.fillText(fitText(ctx, box.namespace, box.w - 20), box.x + 10, box.y + NS_HEADER_H / 2 + 1);
             });
 
-            // ── 2. Inferred connections – same namespace, dashed ────────────
-            pods.forEach((pod, i) => {
-                pods.slice(i + 1).forEach(other => {
-                    if (pod.namespace !== other.namespace) return;
-                    const colors = namespaceColorMap[pod.namespace];
-                    if (!colors) return;
+            // ── 4. Pods ─────────────────────────────────────────────────────
+            const pulse = (Date.now() % 1400) / 1400;
+            tiles.forEach(tile => {
+                const { pod } = tile;
+                const style = HEALTH_STYLE[pod.health];
+                const isSelected = selectedPod?.id === pod.id;
 
-                    ctx.save();
-                    ctx.beginPath();
-                    ctx.moveTo(pod.x, pod.y);
-                    ctx.lineTo(other.x, other.y);
-                    ctx.strokeStyle = colors.stroke.replace('0.30)', '0.18)');
-                    ctx.lineWidth = 2;
-                    ctx.setLineDash([4, 7]);
+                if (pod.health === 'critical') {
+                    boxPath(ctx, tile, 4, 1 + pulse * 5);
+                    ctx.strokeStyle = `rgba(239,68,68,${(1 - pulse) * 0.7})`;
+                    ctx.lineWidth = 1.5;
                     ctx.stroke();
-                    ctx.setLineDash([]);
-                    ctx.restore();
-                });
+                }
+
+                boxPath(ctx, tile, 4);
+                ctx.fillStyle = style.fill;
+                ctx.fill();
+                ctx.strokeStyle = isSelected ? '#ffffff' : style.stroke;
+                ctx.lineWidth = isSelected ? 2 : 1;
+                ctx.stroke();
+
+                // Status square
+                ctx.fillStyle = style.accent;
+                ctx.fillRect(tile.x + 10, tile.y + 12, 8, 8);
+
+                if (!showText) return;
+                const textX = tile.x + 25;
+                const textW = tile.w - 33;
+                ctx.font = `600 11px ${FONT}`;
+                ctx.fillStyle = '#f1f5f9';
+                ctx.fillText(fitText(ctx, pod.name, textW), textX, showDetail ? tile.y + 16 : tile.y + tile.h / 2);
+                if (!showDetail) return;
+
+                const dnsMs = (pod.metrics.dns_latency || 0) / 1000;
+                const status = dnsMs > 0 ? `${style.label} · DNS ${dnsMs.toFixed(1)} ms` : style.label;
+                ctx.font = `10px ${FONT}`;
+                ctx.fillStyle = pod.health === 'good' ? 'rgba(203,213,225,0.75)' : style.accent;
+                ctx.fillText(fitText(ctx, status, textW), textX, tile.y + 32);
             });
 
-            // ── 3. Real connections – curved line + arrow + latency label ───
+            // ── 5. Observed connections ─────────────────────────────────────
             connections.forEach(conn => {
-                const source = pods.find(p => p.id === conn.source);
-                const target = pods.find(p => p.id === conn.target);
+                const source = tileById.get(conn.source);
+                const target = tileById.get(conn.target);
                 if (!source || !target) return;
 
                 const color = conn.latency > 10000 ? '#ef4444' : conn.latency > 5000 ? '#f59e0b' : '#3b82f6';
-                const midX = (source.x + target.x) / 2;
-                const midY = (source.y + target.y) / 2;
-                const dx = target.x - source.x;
-                const dy = target.y - source.y;
-                const angle = Math.atan2(dy, dx);
-                const offset = 30;
-                const controlX = midX + offset * Math.cos(angle + Math.PI / 2);
-                const controlY = midY + offset * Math.sin(angle + Math.PI / 2);
+                const points = elbow(source, target);
+                ctx.strokeStyle = color;
+                ctx.lineWidth = 1.5;
+                strokePoints(ctx, points);
 
-                // Curved line
+                const [px, py] = points[2];
+                const [tx, ty] = points[3];
+                const a = Math.atan2(ty - py, tx - px);
                 ctx.beginPath();
-                ctx.moveTo(source.x, source.y);
-                ctx.quadraticCurveTo(controlX, controlY, target.x, target.y);
-                ctx.strokeStyle = `${color}90`;
-                ctx.lineWidth = 3.5;
-                ctx.stroke();
-
-                // Arrowhead at target (along bezier tangent at t=1)
-                const tDirX = target.x - controlX;
-                const tDirY = target.y - controlY;
-                const tLen = Math.hypot(tDirX, tDirY) || 1;
-                const nx = tDirX / tLen;
-                const ny = tDirY / tLen;
-                const podR = 24;
-                const arrowTipX = target.x - nx * podR;
-                const arrowTipY = target.y - ny * podR;
-                const arrowLen = 11;
-                const arrowSpread = Math.PI / 5;
-                const arrowA = Math.atan2(ny, nx);
-                ctx.beginPath();
-                ctx.moveTo(arrowTipX, arrowTipY);
-                ctx.lineTo(arrowTipX - arrowLen * Math.cos(arrowA - arrowSpread),
-                           arrowTipY - arrowLen * Math.sin(arrowA - arrowSpread));
-                ctx.lineTo(arrowTipX - arrowLen * Math.cos(arrowA + arrowSpread),
-                           arrowTipY - arrowLen * Math.sin(arrowA + arrowSpread));
+                ctx.moveTo(tx, ty);
+                ctx.lineTo(tx - 8 * Math.cos(a - 0.45), ty - 8 * Math.sin(a - 0.45));
+                ctx.lineTo(tx - 8 * Math.cos(a + 0.45), ty - 8 * Math.sin(a + 0.45));
                 ctx.closePath();
-                ctx.fillStyle = `${color}cc`;
+                ctx.fillStyle = color;
                 ctx.fill();
 
-                // Latency label at bezier midpoint
-                if (conn.latency > 0) {
-                    const t = 0.5;
-                    const lx = (1-t)*(1-t)*source.x + 2*(1-t)*t*controlX + t*t*target.x;
-                    const ly = (1-t)*(1-t)*source.y + 2*(1-t)*t*controlY + t*t*target.y - 13;
-                    ctx.save();
+                if (conn.latency > 0 && showDetail) {
                     ctx.font = 'bold 10px monospace';
                     ctx.textAlign = 'center';
-                    ctx.fillStyle = color;
-                    ctx.fillText(`${(conn.latency / 1000).toFixed(1)}ms`, lx, ly);
-                    ctx.restore();
-                }
-
-                // Animated flow particles
-                if (!isPaused) {
-                    for (let i = 0; i < 2; i++) {
-                        const progress = ((Date.now() / 1500 + i * 0.5) % 1);
-                        const t = progress;
-                        const x = Math.pow(1 - t, 2) * source.x + 
-                                 2 * (1 - t) * t * controlX + 
-                                 Math.pow(t, 2) * target.x;
-                        const y = Math.pow(1 - t, 2) * source.y + 
-                                 2 * (1 - t) * t * controlY + 
-                                 Math.pow(t, 2) * target.y;
-                        const gradient = ctx.createRadialGradient(x, y, 0, x, y, 8);
-                        gradient.addColorStop(0, color);
-                        gradient.addColorStop(0.5, `${color}80`);
-                        gradient.addColorStop(1, `${color}00`);
-                        ctx.beginPath();
-                        ctx.arc(x, y, 8, 0, Math.PI * 2);
-                        ctx.fillStyle = gradient;
-                        ctx.fill();
-                    }
+                    ctx.fillText(
+                        `${(conn.latency / 1000).toFixed(1)}ms`,
+                        (points[1][0] + points[2][0]) / 2,
+                        (points[1][1] + points[2][1]) / 2 - 8,
+                    );
+                    ctx.textAlign = 'left';
                 }
             });
 
-            // Draw pods
-            const now = Date.now();
-            pods.forEach(pod => {
-                const isSelected = selectedPod?.id === pod.id;
-                const isDragging = draggedPod?.id === pod.id;
-                const radius = isSelected ? 28 : isDragging ? 30 : 24;
-
-                // ── Pulsing rings for critical pods ──────────────────────────
-                if (pod.health === 'critical' && !isPaused) {
-                    for (let ring = 0; ring < 2; ring++) {
-                        const phase = ((now + ring * 600) % 1200) / 1200;
-                        const pulseR = radius + 5 + phase * 16;
-                        const alpha = (1 - phase) * 0.55;
-                        ctx.beginPath();
-                        ctx.arc(pod.x, pod.y, pulseR, 0, Math.PI * 2);
-                        ctx.strokeStyle = `rgba(239, 68, 68, ${alpha})`;
-                        ctx.lineWidth = 1.5;
-                        ctx.stroke();
-                    }
-                }
-
-                // ── Dashed ring for warning pods ─────────────────────────────
-                if (pod.health === 'warning') {
-                    ctx.save();
-                    ctx.setLineDash([4, 4]);
-                    ctx.lineDashOffset = -(now / 60) % 16;
-                    ctx.beginPath();
-                    ctx.arc(pod.x, pod.y, radius + 5, 0, Math.PI * 2);
-                    ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
-                    ctx.lineWidth = 1.5;
-                    ctx.stroke();
-                    ctx.setLineDash([]);
-                    ctx.restore();
-                }
-
-                // ── Selection glow ────────────────────────────────────────────
-                if (isSelected || isDragging) {
-                    ctx.beginPath();
-                    ctx.arc(pod.x, pod.y, radius + 10, 0, Math.PI * 2);
-                    const glowGradient = ctx.createRadialGradient(pod.x, pod.y, radius, pod.x, pod.y, radius + 10);
-                    const glowColor = pod.health === 'critical' ? 'rgba(239, 68, 68, 0.35)' :
-                                     pod.health === 'warning' ? 'rgba(245, 158, 11, 0.35)' : 'rgba(59, 130, 246, 0.35)';
-                    glowGradient.addColorStop(0, glowColor);
-                    glowGradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
-                    ctx.fillStyle = glowGradient;
-                    ctx.fill();
-                }
-
-                // ── Pod circle ────────────────────────────────────────────────
-                ctx.beginPath();
-                ctx.arc(pod.x, pod.y, radius, 0, Math.PI * 2);
-                const gradient = ctx.createRadialGradient(
-                    pod.x - radius / 3, pod.y - radius / 3, 0,
-                    pod.x, pod.y, radius
-                );
-                if (pod.health === 'critical') {
-                    gradient.addColorStop(0, '#f87171');
-                    gradient.addColorStop(0.6, '#ef4444');
-                    gradient.addColorStop(1, '#991b1b');
-                } else if (pod.health === 'warning') {
-                    gradient.addColorStop(0, '#fde68a');
-                    gradient.addColorStop(0.6, '#fbbf24');
-                    gradient.addColorStop(1, '#b45309');
-                } else {
-                    gradient.addColorStop(0, '#93c5fd');
-                    gradient.addColorStop(0.6, '#60a5fa');
-                    gradient.addColorStop(1, '#1d4ed8');
-                }
-                ctx.fillStyle = gradient;
-                ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
-                ctx.shadowBlur = 15;
-                ctx.shadowOffsetX = 0;
-                ctx.shadowOffsetY = 5;
-                ctx.fill();
-
-                ctx.shadowColor = 'transparent';
-                ctx.shadowBlur = 0;
-                ctx.strokeStyle = isSelected ? '#fff' :
-                    pod.health === 'critical' ? 'rgba(252, 165, 165, 0.7)' :
-                    pod.health === 'warning'  ? 'rgba(253, 230, 138, 0.7)' :
-                                               'rgba(147, 197, 253, 0.5)';
-                ctx.lineWidth = isSelected ? 3 : 2;
-                ctx.stroke();
-
-                // ── Health arc (DNS latency progress ring) ────────────────────
-                const dnsVal = pod.metrics.dns_latency || 0;
-                const arcFraction = Math.min(dnsVal / 10000, 1);
-                if (arcFraction > 0.04) {
-                    const arcR = radius + 4;
-                    const arcStart = -Math.PI / 2;
-                    ctx.beginPath();
-                    ctx.arc(pod.x, pod.y, arcR, 0, Math.PI * 2);
-                    ctx.strokeStyle = 'rgba(255,255,255,0.07)';
-                    ctx.lineWidth = 2;
-                    ctx.stroke();
-                    const arcColor = arcFraction > 0.8 ? '#ef4444' : arcFraction > 0.5 ? '#f59e0b' : '#22d3ee';
-                    ctx.beginPath();
-                    ctx.arc(pod.x, pod.y, arcR, arcStart, arcStart + arcFraction * Math.PI * 2);
-                    ctx.strokeStyle = arcColor;
-                    ctx.lineWidth = 2;
-                    ctx.lineCap = 'round';
-                    ctx.stroke();
-                    ctx.lineCap = 'butt';
-                }
-
-                // ── Hexagon (Kubernetes) icon ─────────────────────────────────
-                const hexSize = 8;
-                ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
-                ctx.beginPath();
-                for (let i = 0; i < 6; i++) {
-                    const a = (Math.PI / 3) * i - Math.PI / 2;
-                    const hx = pod.x + hexSize * Math.cos(a);
-                    const hy = pod.y + hexSize * Math.sin(a);
-                    if (i === 0) ctx.moveTo(hx, hy); else ctx.lineTo(hx, hy);
-                }
-                ctx.closePath();
-                ctx.fill();
-                ctx.strokeStyle = 'rgba(0, 0, 0, 0.25)';
-                ctx.lineWidth = 1;
-                ctx.stroke();
-
-                // Inner health-colour dot
-                ctx.beginPath();
-                ctx.arc(pod.x, pod.y, hexSize * 0.38, 0, Math.PI * 2);
-                ctx.fillStyle = pod.health === 'critical' ? '#dc2626' :
-                               pod.health === 'warning'  ? '#d97706' : '#2563eb';
-                ctx.fill();
-
-                // ── Status dot (bottom-right corner) ─────────────────────────
-                const dotX = pod.x + radius * 0.68;
-                const dotY = pod.y + radius * 0.68;
-                ctx.beginPath();
-                ctx.arc(dotX, dotY, 4, 0, Math.PI * 2);
-                ctx.fillStyle = pod.health === 'critical' ? '#ef4444' :
-                               pod.health === 'warning'  ? '#f59e0b' : '#22c55e';
-                ctx.fill();
-                ctx.strokeStyle = '#0f172a';
-                ctx.lineWidth = 1;
-                ctx.stroke();
-
-                // ── Connection count badge ────────────────────────────────────
-                if (pod.connections > 0) {
-                    ctx.beginPath();
-                    ctx.arc(pod.x + radius - 6, pod.y - radius + 6, 8, 0, Math.PI * 2);
-                    ctx.fillStyle = '#1e293b';
-                    ctx.fill();
-                    ctx.strokeStyle = '#3b82f6';
-                    ctx.lineWidth = 1.5;
-                    ctx.stroke();
-                    ctx.fillStyle = '#fff';
-                    ctx.font = 'bold 8px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    ctx.fillText(pod.connections.toString(), pod.x + radius - 6, pod.y - radius + 6);
-                }
-
-                // ── Pod name ──────────────────────────────────────────────────
-                ctx.fillStyle = '#f1f5f9';
-                ctx.font = 'bold 10px sans-serif';
-                ctx.textAlign = 'center';
-                ctx.textBaseline = 'top';
-                const displayName = pod.name.length > 16 ? pod.name.substring(0, 14) + '..' : pod.name;
-                ctx.fillText(displayName, pod.x, pod.y + radius + 6);
-
-                // Namespace
-                ctx.font = '9px sans-serif';
-                ctx.fillStyle = 'rgba(203, 213, 225, 0.65)';
-                ctx.fillText(pod.namespace, pod.x, pod.y + radius + 18);
-            });
-
-            requestAnimationFrame(draw);
+            // Only critical pods are animated
+            if (hasCritical) frame = requestAnimationFrame(draw);
         };
 
         draw();
-    }, [pods, connections, selectedPod, draggedPod, isPaused, namespaceColorMap, viewMode, clusterTopology]);
+        return () => cancelAnimationFrame(frame);
+    }, [layout, camera, connections, selectedPod, namespaceColorMap, showNamespaceLinks, canvasDims.w, canvasHeight]);
 
     // Mouse handlers
-    const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-
-        const rect = canvas.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
-
-        const clickedPod = pods.find(pod => {
-            const dx = pod.x - x;
-            const dy = pod.y - y;
-            return Math.sqrt(dx * dx + dy * dy) < 28;
-        });
-
-        if (clickedPod) {
-            setDraggedPod(clickedPod);
-            setDragOffset({ x: x - clickedPod.x, y: y - clickedPod.y });
-            setSelectedPod(clickedPod);
-            
-            // Fetch full metrics for selected pod
-            if (displayMetrics?.pods && displayMetrics.pods[clickedPod.id]) {
-                setSelectedPodMetrics(displayMetrics.pods[clickedPod.id]);
+    const podAt = (e: React.MouseEvent<HTMLCanvasElement>): PodNode | null => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const x = (e.clientX - rect.left - camera.x) / camera.k;
+        const y = (e.clientY - rect.top - camera.y) / camera.k;
+        for (const node of layout.nodes) {
+            for (const ns of node.namespaces) {
+                const hit = ns.tiles.find(t => x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h);
+                if (hit) return hit.pod;
             }
-        } else {
-            setSelectedPod(null);
-            setSelectedPodMetrics(null);
         }
+        return null;
+    };
+
+    const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+        if (e.button !== 0) return;
+        dragRef.current = { x: e.clientX, y: e.clientY, camX: camera.x, camY: camera.y, moved: false };
+    };
+
+    const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+        const drag = dragRef.current;
+        dragRef.current = null;
+        // A click selects; a drag only pans
+        if (drag && !drag.moved) setSelectedPod(podAt(e));
     };
 
     const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-        const canvas = canvasRef.current;
-        if (!canvas || !draggedPod) return;
-
-        const rect = canvas.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
-
-        setPods(prevPods => 
-            prevPods.map(pod => 
-                pod.id === draggedPod.id
-                    ? { ...pod, x: x - dragOffset.x, y: y - dragOffset.y, vx: 0, vy: 0 }
-                    : pod
-            )
-        );
-    };
-
-    const handleMouseUp = () => {
-        setDraggedPod(null);
+        const drag = dragRef.current;
+        if (drag) {
+            const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+            if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+            drag.moved = true;
+            userMovedRef.current = true;
+            e.currentTarget.style.cursor = 'grabbing';
+            setCamera(c => ({ ...c, x: drag.camX + dx, y: drag.camY + dy }));
+            return;
+        }
+        const pod = podAt(e);
+        e.currentTarget.style.cursor = pod ? 'pointer' : 'grab';
+        e.currentTarget.title = pod ? `${pod.namespace}/${pod.name}` : '';
     };
 
     // Pod actions
@@ -1023,6 +880,12 @@ export function NetworkTopology() {
     // Logs can still be fetched manually when viewing suggestion details
     
     // Get pod count for selected node from cluster topology
+    // Live view of the selected pod, read from the node it runs on
+    const livePod = selectedPod ? pods.find(p => p.id === selectedPod.id) ?? selectedPod : null;
+    const selectedPodMetrics: any = livePod
+        ? Object.values(clusterMetrics).find(m => m.node_name === livePod.node)?.pods?.[livePod.id] ?? null
+        : null;
+
     const selectedNodePodCount = selectedNode && clusterTopology?.nodes
         ? (() => {
             const selectedNodeData = clusterTopology.nodes.find((node: any) => node.name === selectedNode);
@@ -1075,11 +938,10 @@ export function NetworkTopology() {
                     </div>
 
                     <button 
-                        className={`control-btn-pro ${isPaused ? '' : 'active'}`}
-                        onClick={() => setIsPaused(!isPaused)}
+                        className={`control-btn-pro ${showNamespaceLinks ? 'active' : ''}`}
+                        onClick={() => setShowNamespaceLinks(!showNamespaceLinks)}
                     >
-                        {isPaused ? <FiRefreshCw /> : ''}
-                        {isPaused ? 'Resume' : 'Pause'}
+                        Namespace Links
                     </button>
                     <button 
                         className={`control-btn-pro ${showMigrationAdvisor ? 'active' : ''}`}
@@ -1121,12 +983,14 @@ export function NetworkTopology() {
                             {ns}
                         </span>
                     ))}
+                    {showNamespaceLinks && (
                     <span
                         className="topology-ns-tag"
                         style={{ color: 'rgba(148,163,184,0.7)', borderColor: 'rgba(148,163,184,0.25)', background: 'transparent', borderStyle: 'dashed', marginLeft: 'auto' }}
                     >
                         ╌╌ same-namespace link
                     </span>
+                    )}
                 </div>
             )}
 
@@ -1136,13 +1000,26 @@ export function NetworkTopology() {
                     <canvas
                         ref={canvasRef}
                         onMouseDown={handleMouseDown}
-                        onMouseMove={handleMouseMove}
                         onMouseUp={handleMouseUp}
-                        onMouseLeave={handleMouseUp}
-                        style={{ cursor: draggedPod ? 'grabbing' : 'grab', display: 'block', width: '100%', height: '100%' }}
+                        onMouseMove={handleMouseMove}
+                        onMouseLeave={() => { dragRef.current = null; }}
+                        onDoubleClick={fitToView}
+                        style={{ width: canvasDims.w, height: canvasHeight }}
                     />
 
-                    {pods.length === 0 && (
+                    {layout.nodes.length > 0 && (
+                        <div className="topology-zoom-controls" role="toolbar" aria-label="Zoom controls">
+                            <button onClick={() => zoomBy(1.25)} title="Zoom in"><FiZoomIn /></button>
+                            <button onClick={() => zoomBy(0.8)} title="Zoom out"><FiZoomOut /></button>
+                            <button onClick={fitToView} title="Fit to view (double-click canvas)"><FiMaximize /></button>
+                            <span className="topology-zoom-level">{Math.round(camera.k * 100)}%</span>
+                        </div>
+                    )}
+                    {layout.nodes.length > 0 && (
+                        <div className="topology-hint">Scroll to zoom · Drag to pan · Double-click to fit</div>
+                    )}
+
+                    {pods.length === 0 && layout.nodes.length === 0 && (
                         <div className="topology-empty">
                             <p>No pods available</p>
                             <span>Deploy pods to see network topology</span>
@@ -1168,8 +1045,8 @@ export function NetworkTopology() {
                             <h4>Health Status</h4>
                             <div className="panel-metric">
                                 <span>Overall Health:</span>
-                                <span className={`health-badge ${selectedPod.health}`}>
-                                    {selectedPod.health.toUpperCase()}
+                                <span className={`health-badge ${livePod?.health ?? 'good'}`}>
+                                    {(livePod?.health ?? 'good').toUpperCase()}
                                 </span>
                             </div>
                             <div className="panel-metric">
@@ -1182,12 +1059,16 @@ export function NetworkTopology() {
                             <div className="metrics-section">
                                 <h4>DNS Metrics</h4>
                                 <div className="panel-metric">
+                                    <span>Recent Latency:</span>
+                                    <span>{((livePod?.metrics.dns_latency || 0) / 1000).toFixed(2)} ms</span>
+                                </div>
+                                <div className="panel-metric">
                                     <span>Avg Latency:</span>
-                                    <span>{((selectedPodMetrics.dns_latency?.avg_latency_us || 0) / 1000).toFixed(2)} ms</span>
+                                    <span>{((selectedPodMetrics.dns_latency?.avg_latency_ns || 0) / 1e6).toFixed(2)} ms</span>
                                 </div>
                                 <div className="panel-metric">
                                     <span>Max Latency:</span>
-                                    <span>{((selectedPodMetrics.dns_latency?.max_latency_us || 0) / 1000).toFixed(2)} ms</span>
+                                    <span>{((selectedPodMetrics.dns_latency?.max_latency_ns || 0) / 1e6).toFixed(2)} ms</span>
                                 </div>
                                 <div className="panel-metric">
                                     <span>Total Queries:</span>
