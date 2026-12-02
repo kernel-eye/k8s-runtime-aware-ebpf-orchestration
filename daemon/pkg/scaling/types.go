@@ -28,6 +28,13 @@ type ScalingRule struct {
 	Action             string `bson:"action,omitempty" json:"action,omitempty"`
 	UseCustomScheduler bool   `bson:"useCustomScheduler,omitempty" json:"useCustomScheduler,omitempty"`
 
+	// LoadAware adds checks to a scale-up rule: it acts only when most pods are over the
+	// limit and traffic is above normal, and it releases the extra pods once the
+	// remaining ones can carry the traffic.
+	LoadAware bool `bson:"loadAware,omitempty" json:"loadAware,omitempty"`
+	// PodCapacity is the events per second each pod carried when the rule last scaled up.
+	PodCapacity float64 `bson:"podCapacity,omitempty" json:"podCapacity,omitempty"`
+
 	// status fields populated by the scaling controller
 	LastAction   string    `bson:"lastAction,omitempty" json:"lastAction,omitempty"`
 	LastActionAt time.Time `bson:"lastActionAt,omitempty" json:"lastActionAt,omitempty"`

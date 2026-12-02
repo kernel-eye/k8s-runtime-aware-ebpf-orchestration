@@ -67,10 +67,10 @@ export class RecentPodTracker {
             );
 
             if (!state || counterReset) {
-                // No earlier sample to compare with: start from the lifetime average.
+                // Nothing to compare with yet. The lifetime average would show old incidents as current.
                 state = {
                     samples: [sample],
-                    dnsLatencyUs: sample.dnsEvents > 0 ? sample.dnsTotalNs / sample.dnsEvents / 1000 : 0,
+                    dnsLatencyUs: 0,
                     dnsUpdatedAt: now,
                 };
                 this.pods.set(key, state);
@@ -105,8 +105,8 @@ export class RecentPodTracker {
     }
 }
 
-export function podHealth(m: RecentPodMetrics): PodHealth {
-    if (m.dnsLatencyUs > 10000 || m.retransmissions > 5 || m.packetLoss > 3) return 'critical';
-    if (m.dnsLatencyUs > 5000 || m.retransmissions > 1 || m.packetLoss > 1) return 'warning';
+export function podHealth(m: RecentPodMetrics, dnsCriticalUs = 10000, dnsWarningUs = 5000): PodHealth {
+    if (m.dnsLatencyUs > dnsCriticalUs || m.retransmissions > 5 || m.packetLoss > 3) return 'critical';
+    if (m.dnsLatencyUs > dnsWarningUs || m.retransmissions > 1 || m.packetLoss > 1) return 'warning';
     return 'good';
 }

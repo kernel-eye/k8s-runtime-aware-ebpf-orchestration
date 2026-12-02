@@ -1,4 +1,5 @@
 import './Page.css';
+import { ScalingSignals, formatScalingValue, scalingMetricLabel } from '../components/ScalingSignals';
 import { useEffect, useMemo, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { ScalingRulesTable } from '../components/ScalingRulesTable';
@@ -6,7 +7,7 @@ import { ScalingRuleForm } from '../components/ScalingRuleForm';
 import { useScalingRules } from '../hooks/useScalingRules';
 import { useScalingPlacement } from '../hooks/useScalingPlacement';
 import { api } from '../services/api';
-import type { ScalingRule, ScalingPlacementPod } from '../types/scaling';
+import type { MetricType, ScalingRule, ScalingPlacementPod } from '../types/scaling';
 import type { Node, Pod } from '../types/api';
 
 export function ScalingRules() {
@@ -22,7 +23,7 @@ export function ScalingRules() {
     const [nodeError, setNodeError] = useState<string | null>(null);
     const [formTarget, setFormTarget] = useState<{ namespace?: string; deployment?: string }>({});
     const [schedulingExpanded, setSchedulingExpanded] = useState(true);
-    const pollingInterval = showForm ? 0 : 15000;
+    const pollingInterval = 5000;
     const { rules, deployments, latestMetrics, loading, error, createRule, updateRule, toggleRule, deleteRule, reload } = useScalingRules(selectedNodeKey, pollingInterval);
     const { data: placementData, loading: placementLoading, error: placementError, fetchPlacement } = useScalingPlacement();
     const location = useLocation();
@@ -115,11 +116,13 @@ export function ScalingRules() {
         const latest = ruleEnabled ? latestMetrics[metricKey] : undefined;
         const latestValue = ruleEnabled ? (latest?.value ?? active.lastValue) : undefined;
         const hasLastAction = ruleEnabled && Boolean(active.lastAction && active.lastAction !== 'noop' && active.lastActionAt);
-        const isStaleAction = hasLastAction && dep && active.lastTo !== undefined && dep.replicas !== active.lastTo;
-        const lastActionText = hasLastAction && !isStaleAction
-            ? `${active.lastAction}${active.lastFrom !== undefined && active.lastTo !== undefined ? ` (${active.lastFrom}→${active.lastTo})` : ''}`
+        const changedSince = hasLastAction && dep && active.lastTo !== undefined && dep.replicas !== active.lastTo;
+        const lastActionText = hasLastAction
+            ? `${active.lastAction === 'scale_down' ? 'Scaled down' : 'Scaled up'}${active.lastFrom !== undefined && active.lastTo !== undefined ? ` ${active.lastFrom} → ${active.lastTo}` : ''}`
             : '—';
-        const lastActionAt = hasLastAction && !isStaleAction ? new Date(active.lastActionAt as string).toLocaleString() : '';
+        const lastActionAt = hasLastAction
+            ? `${new Date(active.lastActionAt as string).toLocaleString()}${changedSince ? `, now ${dep.replicas}` : ''}`
+            : '';
 
         return { active, ruleEnabled, dep, latestValue, lastActionText, lastActionAt };
     }, [rules, selectedId, deployments, latestMetrics]);
@@ -312,8 +315,8 @@ export function ScalingRules() {
         <div className="page-container">
             <div className="page-header scaling-header">
                 <div className="page-title-section">
-                    <h1 className="page-title">Scaling Rules Management</h1>
-                    <p className="page-subtitle">Manage autoscaling rules driven by eBPF telemetry</p>
+                    <h1 className="page-title">Scaling</h1>
+                    <p className="page-subtitle">Autoscaling rules driven by eBPF telemetry</p>
                 </div>
                 <div className="scaling-node-picker">
                     <label>Trigger Node (Observed)</label>
@@ -337,6 +340,8 @@ export function ScalingRules() {
             </div>
 
             <div className="page-content">
+                <ScalingSignals rules={rules ?? []} deployments={deployments} latestMetrics={latestMetrics} selectedId={selectedId} onSelect={setSelectedId} />
+
                 {activeRuleData && (
                     <div className="scaling-hero">
                         <div className="scaling-hero-header">
@@ -358,11 +363,11 @@ export function ScalingRules() {
                                 </div>
                                 <div className="summary-row">
                                     <span>Trigger</span>
-                                    <strong>{activeRuleData.active.metric} {activeRuleData.active.operator} {activeRuleData.active.threshold}</strong>
+                                    <strong>{scalingMetricLabel(activeRuleData.active.metric)} {activeRuleData.active.operator} {formatScalingValue(activeRuleData.active.metric, activeRuleData.active.threshold)}</strong>
                                 </div>
                                 <div className="summary-row">
                                     <span>Action</span>
-                                    <strong>{activeRuleData.active.action} by {activeRuleData.active.step}</strong>
+                                    <strong>{activeRuleData.active.action === 'scale_down' ? 'Scale down' : 'Scale up'} by {activeRuleData.active.step}</strong>
                                 </div>
                                 <div className="summary-row">
                                     <span>Guardrails</span>
@@ -381,8 +386,8 @@ export function ScalingRules() {
                                 </div>
                                 <div className="scaling-metric-card">
                                     <div className="metric-label">Latest Metric</div>
-                                    <div className="metric-value">{activeRuleData.latestValue !== undefined ? `${activeRuleData.latestValue}` : '—'}</div>
-                                    <div className="metric-subtext">{activeRuleData.active.metric}</div>
+                                    <div className="metric-value">{activeRuleData.latestValue !== undefined ? formatScalingValue(activeRuleData.active.metric, activeRuleData.latestValue) : '—'}</div>
+                                    <div className="metric-subtext">{scalingMetricLabel(activeRuleData.active.metric)}</div>
                                 </div>
                                 <div className="scaling-metric-card">
                                     <div className="metric-label">Last Action</div>
@@ -412,7 +417,7 @@ export function ScalingRules() {
                     </div>
                     <div className="overview-card">
                         <div className="overview-label">Top Metric</div>
-                        <div className="overview-value">{metricsSummary.topMetric}</div>
+                        <div className="overview-value">{scalingMetricLabel(metricsSummary.topMetric as MetricType)}</div>
                         <div className="overview-subtext">Most used signal.</div>
                     </div>
                 </div>
@@ -484,7 +489,7 @@ export function ScalingRules() {
                                     <div className="health-item" key={rule._id}>
                                         <div>
                                             <div className="health-title">{target}</div>
-                                            <div className="health-meta">{rule.metric} {rule.operator} {rule.threshold}</div>
+                                            <div className="health-meta">{scalingMetricLabel(rule.metric)} {rule.operator} {formatScalingValue(rule.metric, rule.threshold)}</div>
                                         </div>
                                         <div className={`health-status ${healthOk ? 'ok' : 'warn'}`}>
                                             {healthOk ? 'OK' : 'Check limits'}
@@ -510,7 +515,7 @@ export function ScalingRules() {
                                 return (
                                     <div className="activity-item" key={rule._id}>
                                         <div className="activity-title">{rule.namespace}/{rule.deployment}</div>
-                                        <div className="activity-meta">{rule.metric} {rule.operator} {rule.threshold}</div>
+                                        <div className="activity-meta">{scalingMetricLabel(rule.metric)} {rule.operator} {formatScalingValue(rule.metric, rule.threshold)}</div>
                                         <div className="activity-foot">
                                             <span>{rule.lastAction || '—'}</span>
                                             <span>{actionTime}</span>

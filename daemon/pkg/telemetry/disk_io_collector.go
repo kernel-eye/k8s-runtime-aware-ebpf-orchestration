@@ -398,13 +398,19 @@ func getIOTypeName(ioType uint8) string {
 	}
 }
 
+// snapshot copies the metrics so they can be encoded while collection continues. The
+// caller holds diskIOMutex.
+func (m *DiskIOMetrics) snapshot() *DiskIOMetrics {
+	c := *m
+	c.RecentEvents = append([]DiskIORecord(nil), m.RecentEvents...)
+	return &c
+}
+
 func GetDiskIOMetrics() *DiskIOMetrics {
 	diskIOMutex.RLock()
 	defer diskIOMutex.RUnlock()
 	
-	// Return a copy
-	metricsCopy := *diskIOMetrics
-	return &metricsCopy
+	return diskIOMetrics.snapshot()
 }
 
 func GetPodDiskIOMetrics() map[string]*DiskIOMetrics {
@@ -414,8 +420,7 @@ func GetPodDiskIOMetrics() map[string]*DiskIOMetrics {
 	// Return a copy
 	result := make(map[string]*DiskIOMetrics)
 	for k, v := range diskIOPodMetrics {
-		metricsCopy := *v
-		result[k] = &metricsCopy
+		result[k] = v.snapshot()
 	}
 	return result
 }
@@ -427,8 +432,7 @@ func GetContainerDiskIOMetrics() map[string]*DiskIOMetrics {
 	// Return a copy
 	result := make(map[string]*DiskIOMetrics)
 	for k, v := range diskIOContainerMetrics {
-		metricsCopy := *v
-		result[k] = &metricsCopy
+		result[k] = v.snapshot()
 	}
 	return result
 }
@@ -457,7 +461,7 @@ func (m *DiskIOMetrics) GetType() MetricType {
 func (m *DiskIOMetrics) GetNodeMetrics() NodeMetric {
 	return NodeMetric{
 		Type:  "disk_io",
-		Value: m,
+		Value: GetDiskIOMetrics(),
 	}
 }
 
@@ -470,7 +474,7 @@ func (m *DiskIOMetrics) GetPodMetrics() map[string]PodMetric {
 	for podKey, metrics := range diskIOPodMetrics {
 		result[podKey] = PodMetric{
 			Type:  "disk_io",
-			Value: metrics,
+			Value: metrics.snapshot(),
 		}
 	}
 	
@@ -486,7 +490,7 @@ func (m *DiskIOMetrics) GetContainerMetrics() map[string]PodMetric {
 	for containerKey, metrics := range diskIOContainerMetrics {
 		result[containerKey] = PodMetric{
 			Type:  "disk_io",
-			Value: metrics,
+			Value: metrics.snapshot(),
 		}
 	}
 	

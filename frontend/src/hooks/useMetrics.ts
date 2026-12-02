@@ -1,12 +1,14 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { MetricsResponse, UnifiedMetricsResponse } from '../types/api';
 import { getBackendWsUrl } from '../services/api';
+import { recordClusterMessage } from '../lib/telemetry';
 
 // Module-level singleton to track cluster metrics WebSocket connection
 // This prevents multiple connections even when React StrictMode remounts components
 const clusterMetricsWebSocketSingleton = {
     ws: null as WebSocket | null,
-    messageHandlers: new Set<(message: any) => void>(),
+    // recordClusterMessage is permanent: it keeps chart history while the user moves between pages.
+    messageHandlers: new Set<(message: any) => void>([recordClusterMessage]),
     isConnecting: false,
 };
 
@@ -151,7 +153,6 @@ export function useMetrics(_refreshInterval = 3000, selectedNodeKey?: string | n
     const [error, setError] = useState<Error | null>(null);
     const [availableNodes, setAvailableNodes] = useState<Array<{key: string, name: string, ip: string}>>([]);
     const [totalPodsAcrossAllNodes, setTotalPodsAcrossAllNodes] = useState<number>(0);
-    const [clusterMetrics, setClusterMetrics] = useState<Record<string, UnifiedMetricsResponse>>({});
 
     const clusterMetricsRef = useRef<Record<string, UnifiedMetricsResponse>>({});
     const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -166,7 +167,6 @@ export function useMetrics(_refreshInterval = 3000, selectedNodeKey?: string | n
             ip: data.node_ip || ''
         }));
         setAvailableNodes(nodeList);
-        setClusterMetrics(nodes);
         
         // Calculate total pods across all nodes (deduplicate by pod key)
         const allPodsSet = new Set<string>();
@@ -287,6 +287,7 @@ export function useMetrics(_refreshInterval = 3000, selectedNodeKey?: string | n
                 ws.onclose = () => {
                     console.log('[useMetrics] Cluster WebSocket closed, will reconnect...');
                     clusterMetricsWebSocketSingleton.ws = null;
+                    clusterMetricsWebSocketSingleton.isConnecting = false;
                     scheduleReconnect();
                 };
 
@@ -369,7 +370,7 @@ export function useMetrics(_refreshInterval = 3000, selectedNodeKey?: string | n
         updateSelectedNodeMetrics(selectedNodeKey);
     }, [selectedNodeKey, updateSelectedNodeMetrics]);
 
-    return { metrics, loading, error, availableNodes, totalPodsAcrossAllNodes, clusterMetrics };
+    return { metrics, loading, error, availableNodes, totalPodsAcrossAllNodes };
 }
 
 export function useUnifiedMetricsFromWebSocket(selectedNodeKey?: string | null) {

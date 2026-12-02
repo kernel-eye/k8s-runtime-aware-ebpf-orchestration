@@ -8,7 +8,7 @@ import type {
     CommStats,
     CommLogEntry,
 } from '../types/api';
-import type { ScalingRule, LatestMetric, DeploymentInfo, ScalingPlacementResponse } from '../types/scaling';
+import type { ScalingRule, ScalingDecision, LatestMetric, DeploymentInfo, ScalingPlacementResponse } from '../types/scaling';
 
 /** Backend port (daemon). */
 const BACKEND_PORT = (import.meta as any).env?.VITE_API_PORT || '8080';
@@ -633,6 +633,14 @@ export const api = {
         });
         if (!response.ok) {
             throw new Error(`Failed to fetch namespaces: ${response.status} ${response.statusText}`);
+        }
+        return response.json();
+    },
+
+    async getScalingDecisions(): Promise<Record<string, ScalingDecision>> {
+        const response = await fetch(`${SCALING_API_BASE}/api/scaling/decisions`, { cache: 'no-cache' });
+        if (!response.ok) {
+            throw new Error(`Failed to fetch scaling decisions: ${response.status} ${response.statusText}`);
         }
         return response.json();
     },

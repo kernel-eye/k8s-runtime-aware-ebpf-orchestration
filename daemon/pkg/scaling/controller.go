@@ -14,12 +14,43 @@ import (
 const (
 	scalingLoopInterval  = 5 * time.Second
 	rulesRefreshInterval = 10 * time.Second
+
+	// A breach must last this long before acting, so one slow request cannot scale.
+	breachHold = 10 * time.Second
+	// Minimum time between actions on a rule, across all daemons.
+	scalingCooldown = 30 * time.Second
 )
 
 type scalingController struct {
 	k8sClient *kubernetes.Clientset
 	rulesMu   sync.RWMutex
 	rules     []ScalingRule
+	breaches  breachTracker
+	loads     *loadTracker
+}
+
+// breachTracker records since when each rule has wanted the same action without a break.
+type breachTracker map[string]breach
+
+type breach struct {
+	action string
+	since  time.Time
+}
+
+func (b breachTracker) reset(ruleID string) { delete(b, ruleID) }
+
+// sustained reports whether a rule has wanted an action for long enough to take it.
+func (b breachTracker) sustained(ruleID, action string, hold time.Duration, now time.Time) bool {
+	if action == "noop" {
+		delete(b, ruleID)
+		return false
+	}
+	cur, ok := b[ruleID]
+	if !ok || cur.action != action {
+		b[ruleID] = breach{action, now}
+		return false
+	}
+	return now.Sub(cur.since) >= hold
 }
 
 // subscriber pattern
@@ -31,7 +62,7 @@ func StartScalingController(k8sClient *kubernetes.Clientset) {
 
 	log.Println("[Scaling] Controller started")
 
-	controller := &scalingController{k8sClient: k8sClient}
+	controller := &scalingController{k8sClient: k8sClient, breaches: make(breachTracker), loads: newLoadTracker()}
 	controller.refreshRules()
 
 	trigger := make(chan struct{}, 1)
@@ -188,12 +219,19 @@ func (c *scalingController) evaluateOnce() {
 		return
 	}
 
+	now := time.Now()
+	currentPodValues.prune(now)
+
 	for _, rule := range rules {
-		value, err := GetDeploymentMetricValue(c.k8sClient, rule)
+		ruleID := rule.ID.Hex()
+		reading, err := readRule(c.k8sClient, rule)
 		if err != nil {
-			// don’t spam logs
+			// No current data: an earlier breach must not carry over (not logged, it repeats)
+			c.breaches.reset(ruleID)
+			setDecision(ruleID, Decision{Reason: "No recent data", At: now})
 			continue
 		}
+		value := reading.average
 
 		dep, err := c.k8sClient.AppsV1().
 			Deployments(rule.Namespace).
@@ -208,7 +246,24 @@ func (c *scalingController) evaluateOnce() {
 		}
 
 		desired, action := decideReplicas(current, value, rule)
-		if desired == current {
+		hold := breachHold
+		if rule.LoadAware && rule.Action == "scale_up" {
+			c.loads.learn(ruleID, reading, current, rule, now)
+			var d Decision
+			desired, action, d = decideWithLoad(current, reading, c.loads.normal(ruleID, now), rule)
+			d.At = now
+			setDecision(ruleID, d)
+			if action == "scale_down" {
+				hold = releaseHold
+			}
+		}
+		if !c.breaches.sustained(ruleID, action, hold, now) || desired == current {
+			continue
+		}
+
+		// Every daemon evaluates every rule; only the one that wins the claim acts.
+		claimed, err := ClaimScalingAction(rule.ID, now, scalingCooldown)
+		if err != nil || !claimed {
 			continue
 		}
 
@@ -217,6 +272,7 @@ func (c *scalingController) evaluateOnce() {
 		if _, err := c.k8sClient.AppsV1().
 			Deployments(rule.Namespace).
 			Update(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+			log.Printf("[Scaling] %s/%s update failed: %v", rule.Namespace, rule.Deployment, err)
 			continue
 		}
 
@@ -232,12 +288,17 @@ func (c *scalingController) evaluateOnce() {
 			action,
 		)
 
-		_ = UpdateScalingRuleStatus(rule.ID, map[string]interface{}{
+		status := map[string]interface{}{
 			"lastAction":   action,
 			"lastActionAt": time.Now().UTC(),
 			"lastValue":    value,
 			"lastFrom":     current,
 			"lastTo":       desired,
-		})
+		}
+		if rule.LoadAware && action == "scale_up" && reading.rate > 0 && current > 0 {
+			status["podCapacity"] = reading.rate / float64(current)
+		}
+		_ = UpdateScalingRuleStatus(rule.ID, status)
+		c.refreshRules()
 	}
 }
