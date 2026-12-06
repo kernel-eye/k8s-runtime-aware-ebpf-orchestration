@@ -1184,6 +1184,9 @@ func currentPodValue(metric, namespace, podName string) (float64, bool) {
 		ns, ok := scaling.PodValue(metric, namespace+"/"+podName)
 		return ns / 1000.0, ok
 	}
+	if metric == "sched_latency_us" {
+		return scaling.PodValue(metric, namespace+"/"+podName)
+	}
 	return metricValueForPodWithScope(metric, namespace, podName, "cluster")
 }
 

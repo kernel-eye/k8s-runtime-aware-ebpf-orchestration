@@ -25,21 +25,27 @@ const (
 )
 
 // metricSource says where a rule's metric is found in a pod's cluster-wide telemetry.
-// When total is set, the value is the average over new events. Otherwise it is the
-// field named by value.
+// When total is set, the value is the average over new events. When avg is set, the
+// total is rebuilt from that lifetime average times the event count, so the value is
+// still the average over recent events. When perSecond is set, the value is the rate
+// of the events counter. Otherwise it is the field named by value.
 type metricSource struct {
-	metric telemetry.MetricType
-	events string
-	total  string
-	value  string
+	metric    telemetry.MetricType
+	events    string
+	total     string
+	avg       string
+	perSecond bool
+	value     string
 }
 
 var metricSources = map[string]metricSource{
 	"dns_latency":        {metric: telemetry.MetricTypeDNS, events: "total_events", total: "total_latency_ns"},
 	"rtt":                {metric: telemetry.MetricTypeRTT, events: "total_events", total: "total_rtt_ns"},
-	"tcp_retrans":        {metric: telemetry.MetricTypeTCP, events: "total_events", value: "retransmissions"},
-	"disk_read_latency":  {metric: telemetry.MetricType("disk_io"), events: "total_reads", value: "avg_read_latency_ns"},
-	"disk_write_latency": {metric: telemetry.MetricType("disk_io"), events: "total_writes", value: "avg_write_latency_ns"},
+	"tcp_retrans":        {metric: telemetry.MetricTypeTCP, events: "retransmissions", perSecond: true},
+	"disk_read_latency":  {metric: telemetry.MetricType("disk_io"), events: "total_reads", avg: "avg_read_latency_ns"},
+	"disk_write_latency": {metric: telemetry.MetricType("disk_io"), events: "total_writes", avg: "avg_write_latency_ns"},
+	// CPU scheduling delay: how long a pod's threads wait for a CPU after waking, in microseconds
+	"sched_latency_us": {metric: telemetry.MetricType("sched_latency"), events: "event_count", avg: "avg_runqueue_latency_us"},
 }
 
 type podState struct {
@@ -114,6 +120,9 @@ func (p *podValues) observe(key string, src metricSource, fields map[string]floa
 	defer p.mu.Unlock()
 
 	events, total := fields[src.events], fields[src.total]
+	if src.avg != "" {
+		total = fields[src.avg] * events
+	}
 	st := p.pods[key]
 	if st == nil || events < st.events || (src.total != "" && total < st.total) {
 		// First sight, or the daemon restarted: this is only a baseline.
@@ -123,10 +132,17 @@ func (p *podValues) observe(key string, src metricSource, fields map[string]floa
 		return 0, false
 	}
 	st.seenAt = now
+	if src.perSecond {
+		// A counter: no new events means a rate of zero, which is a current value.
+		st.events, st.total = events, total
+		st.sample(events, total, now)
+		return st.windowRate(now)
+	}
 	if events > st.events {
-		if src.total != "" {
+		switch {
+		case src.total != "" || src.avg != "":
 			st.value = st.average(events, total, now)
-		} else {
+		default:
 			st.value = fields[src.value]
 		}
 		st.events, st.total, st.changedAt = events, total, now
@@ -136,6 +152,28 @@ func (p *podValues) observe(key string, src metricSource, fields map[string]floa
 		return 0, false
 	}
 	return st.value, true
+}
+
+// windowRate returns events per second over the last valueWindow, once the samples
+// cover at least a few seconds.
+func (st *podState) windowRate(now time.Time) (float64, bool) {
+	n := len(st.samples)
+	if n < 2 {
+		return 0, false
+	}
+	last := st.samples[n-1]
+	base := st.samples[0]
+	for _, s := range st.samples {
+		if last.at.Sub(s.at) <= valueWindow {
+			base = s
+			break
+		}
+	}
+	secs := last.at.Sub(base.at).Seconds()
+	if secs < 3 {
+		return 0, false
+	}
+	return (last.events - base.events) / secs, true
 }
 
 // rate returns a pod's events per second, and whether it covers enough time to rely on.

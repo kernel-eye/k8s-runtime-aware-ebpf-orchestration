@@ -426,7 +426,7 @@ func handleScalingLatestMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// The same values the controller acts on: all of the deployment's pods, on any node
-		for _, metric := range []string{"dns_latency", "rtt", "tcp_retrans", "disk_read_latency", "disk_write_latency"} {
+		for _, metric := range []string{"dns_latency", "rtt", "tcp_retrans", "disk_read_latency", "disk_write_latency", "sched_latency_us"} {
 			if value, ok := scaling.AveragePodValue(metric, pods); ok {
 				out = append(out, LatestMetric{
 					Namespace:  dep.Namespace,
