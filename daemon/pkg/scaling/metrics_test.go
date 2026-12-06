@@ -83,3 +83,38 @@ func TestValueAveragesTheWindow(t *testing.T) {
 		t.Fatalf("value %.0f, want 200 ms after the window has passed", v/1e6)
 	}
 }
+
+func TestRetransmissionsAreARate(t *testing.T) {
+	p, src, now := newPodValues(), metricSources["tcp_retrans"], time.Now()
+	at := func(count float64, after time.Duration) (float64, bool) {
+		return p.observe("k", src, map[string]float64{"retransmissions": count}, now.Add(after))
+	}
+
+	at(500, 0) // lifetime count before the rule started: only a baseline
+	for s := 1; s <= 10; s++ {
+		at(500+float64(s)*20, time.Duration(s)*time.Second)
+	}
+	if v, ok := at(720, 11*time.Second); !ok || v < 19 || v > 21 {
+		t.Fatalf("got %v %v, want about 20 retransmissions per second", v, ok)
+	}
+	for s := 12; s <= 30; s++ {
+		at(720, time.Duration(s)*time.Second)
+	}
+	if v, ok := at(720, 31*time.Second); !ok || v != 0 {
+		t.Fatalf("got %v %v, want a current rate of 0 once retransmissions stop", v, ok)
+	}
+}
+
+func TestDiskLatencyUsesRecentEvents(t *testing.T) {
+	p, src, now := newPodValues(), metricSources["disk_read_latency"], time.Now()
+	at := func(reads, lifetimeAvg float64, after time.Duration) (float64, bool) {
+		return p.observe("k", src, map[string]float64{"total_reads": reads, "avg_read_latency_ns": lifetimeAvg}, now.Add(after))
+	}
+
+	at(10000, 1e6, 0) // 10,000 reads at 1 ms
+	// 100 new reads at 50 ms raise the lifetime average only to about 1.5 ms
+	life := (10000*1e6 + 100*50e6) / 10100
+	if v, ok := at(10100, life, 5*time.Second); !ok || v < 49e6 || v > 51e6 {
+		t.Fatalf("got %v %v, want the 50 ms of the new reads, not the lifetime average", v, ok)
+	}
+}
