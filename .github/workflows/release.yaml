@@ -20,7 +20,7 @@ on:
         required: true
 
 permissions:
-  contents: read
+  contents: write   # create the GitHub Release and attach the chart
   packages: write
 
 env:
@@ -128,3 +128,38 @@ jobs:
           helm package charts/kerneleye --version "$VERSION" --app-version "$VERSION" -d dist
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm push "dist/kerneleye-${VERSION}.tgz" "oci://ghcr.io/${OWNER}/charts"
+
+      - name: Create GitHub Release with the chart attached
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          OWNER: ${{ needs.meta.outputs.owner }}
+        run: |
+          cat > notes.md <<NOTES
+          ## Kernel Eye v${VERSION}
+
+          Sidecar-less, runtime-aware Kubernetes orchestration using eBPF.
+
+          ### Install with Helm
+          \`\`\`bash
+          kubectl create namespace ebpf-telemetry
+          kubectl label namespace ebpf-telemetry pod-security.kubernetes.io/enforce=privileged
+          helm install kerneleye oci://ghcr.io/${OWNER}/charts/kerneleye --version ${VERSION} -n ebpf-telemetry
+          \`\`\`
+          Full guide: [Install on Your Cluster (Helm)](https://github.com/${{ github.repository }}#install-on-your-cluster-helm)
+
+          ### Container images
+          - \`ghcr.io/${OWNER}/kerneleye-daemon:${VERSION}\`
+          - \`ghcr.io/${OWNER}/kerneleye-ui:${VERSION}\`
+
+          The Helm chart package is attached below for offline installs.
+          NOTES
+          if gh release view "v${VERSION}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "v${VERSION}" "dist/kerneleye-${VERSION}.tgz" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "v${VERSION}" "dist/kerneleye-${VERSION}.tgz" \
+              --repo "${{ github.repository }}" \
+              --title "Kernel Eye v${VERSION}" \
+              --notes-file notes.md \
+              --target "${{ github.sha }}"
+          fi
