@@ -124,7 +124,7 @@ jobs:
           OWNER: ${{ needs.meta.outputs.owner }}
         run: |
           # Point default image repositories at this repo's owner
-          sed -i "s#ghcr.io/25-26j-434/#ghcr.io/${OWNER}/#g" charts/kerneleye/values.yaml
+          sed -i "s#ghcr.io/kernel-eye/#ghcr.io/${OWNER}/#g" charts/kerneleye/values.yaml
           helm package charts/kerneleye --version "$VERSION" --app-version "$VERSION" -d dist
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm push "dist/kerneleye-${VERSION}.tgz" "oci://ghcr.io/${OWNER}/charts"

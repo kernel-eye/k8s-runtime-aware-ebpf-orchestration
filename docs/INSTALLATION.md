@@ -92,7 +92,7 @@ Choose **one** option.
 ### Option A: published release
 
 ```bash
-helm install kerneleye oci://ghcr.io/25-26j-434/charts/kerneleye \
+helm install kerneleye oci://ghcr.io/kernel-eye/charts/kerneleye \
   --version 0.1.0 \
   --namespace ebpf-telemetry
 ```
@@ -316,7 +316,7 @@ Anyone who can open the console can then delete pods. To limit this to one names
 **Published release:**
 
 ```bash
-helm upgrade kerneleye oci://ghcr.io/25-26j-434/charts/kerneleye \
+helm upgrade kerneleye oci://ghcr.io/kernel-eye/charts/kerneleye \
   --version <new-version> --namespace ebpf-telemetry --reuse-values
 ```
 

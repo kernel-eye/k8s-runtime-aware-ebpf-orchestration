@@ -143,14 +143,14 @@ kubectl create namespace ebpf-telemetry
 kubectl label namespace ebpf-telemetry pod-security.kubernetes.io/enforce=privileged
 
 # 2. Install
-helm install kerneleye oci://ghcr.io/25-26j-434/charts/kerneleye \
+helm install kerneleye oci://ghcr.io/kernel-eye/charts/kerneleye \
   --namespace ebpf-telemetry
 
 # 3. Watch it start (the daemon waits for MongoDB first, ~1-2 min on a fresh install)
 kubectl -n ebpf-telemetry get pods -w
 ```
 
-Pin a version with `--version 0.1.0`. Show every option with `helm show values oci://ghcr.io/25-26j-434/charts/kerneleye`.
+Pin a version with `--version 0.1.0`. Show every option with `helm show values oci://ghcr.io/kernel-eye/charts/kerneleye`.
 
 > The examples use the `ebpf-telemetry` namespace, but any namespace works. The daemon leaves its own namespace out of workload metrics, so its pods and MongoDB don't show up as your workloads.
 
@@ -183,7 +183,7 @@ Only this one port-forward is needed. The dashboard reaches the API through `/ap
 **Ingress (permanent URL):**
 
 ```bash
-helm upgrade kerneleye oci://ghcr.io/25-26j-434/charts/kerneleye -n ebpf-telemetry --reuse-values \
+helm upgrade kerneleye oci://ghcr.io/kernel-eye/charts/kerneleye -n ebpf-telemetry --reuse-values \
   --set ui.ingress.enabled=true \
   --set ui.ingress.className=nginx \
   --set ui.ingress.hosts[0].host=kerneleye.example.com \
@@ -205,7 +205,7 @@ Common settings. See [values.yaml](charts/kerneleye/values.yaml) for all of them
 | Value | Default | Description |
 |---|---|---|
 | `clusterName` | `""` | Name shown in the dashboard header |
-| `daemon.image.repository` / `.tag` | `ghcr.io/25-26j-434/kerneleye-daemon` / chart version | Daemon image (also used by the scheduler) |
+| `daemon.image.repository` / `.tag` | `ghcr.io/kernel-eye/kerneleye-daemon` / chart version | Daemon image (also used by the scheduler) |
 | `daemon.port` | `8080` | Host port the daemon listens on |
 | `daemon.waitForMongo` | `true` | Daemon pods wait until MongoDB accepts writes before starting |
 | `daemon.tolerations` | all taints | Run on every node, including control plane |
@@ -226,7 +226,7 @@ Common settings. See [values.yaml](charts/kerneleye/values.yaml) for all of them
 **Small or test cluster** (single MongoDB, no persistent volume):
 
 ```bash
-helm install kerneleye oci://ghcr.io/25-26j-434/charts/kerneleye -n ebpf-telemetry \
+helm install kerneleye oci://ghcr.io/kernel-eye/charts/kerneleye -n ebpf-telemetry \
   --set mongo.replicas=1 --set mongo.persistence.enabled=false
 ```
 
@@ -236,7 +236,7 @@ helm install kerneleye oci://ghcr.io/25-26j-434/charts/kerneleye -n ebpf-telemet
 kubectl -n ebpf-telemetry create secret generic kerneleye-mongo \
   --from-literal=uri='mongodb://user:pass@mongo.example.com:27017/kerneleye?replicaSet=rs0&authSource=admin'
 
-helm install kerneleye oci://ghcr.io/25-26j-434/charts/kerneleye -n ebpf-telemetry \
+helm install kerneleye oci://ghcr.io/kernel-eye/charts/kerneleye -n ebpf-telemetry \
   --set mongo.enabled=false \
   --set mongo.existingSecret.name=kerneleye-mongo
 ```
@@ -299,7 +299,7 @@ Then manage routing policies on the dashboard's *Routing* page. See [Running Com
 
 ```bash
 # Upgrade to a newer version (keeps your settings)
-helm upgrade kerneleye oci://ghcr.io/25-26j-434/charts/kerneleye -n ebpf-telemetry --reuse-values --version <new>
+helm upgrade kerneleye oci://ghcr.io/kernel-eye/charts/kerneleye -n ebpf-telemetry --reuse-values --version <new>
 
 # Uninstall
 helm uninstall kerneleye -n ebpf-telemetry
@@ -359,9 +359,9 @@ git push origin v0.1.0
 ```
 
 It publishes:
-- `ghcr.io/25-26j-434/kerneleye-daemon:0.1.0` (eBPF objects compiled in CI, daemon and scheduler binaries)
-- `ghcr.io/25-26j-434/kerneleye-ui:0.1.0` (amd64 + arm64)
-- `oci://ghcr.io/25-26j-434/charts/kerneleye` version `0.1.0` (chart and app version taken from the tag)
+- `ghcr.io/kernel-eye/kerneleye-daemon:0.1.0` (eBPF objects compiled in CI, daemon and scheduler binaries)
+- `ghcr.io/kernel-eye/kerneleye-ui:0.1.0` (amd64 + arm64)
+- `oci://ghcr.io/kernel-eye/charts/kerneleye` version `0.1.0` (chart and app version taken from the tag)
 
 **After the first release**, make each of the three packages public so users can pull them without logging in: GitHub → organization → *Packages* → package → *Package settings* → *Change visibility* → **Public**.
 

@@ -1,7 +1,7 @@
 # Default values for the Kernel Eye chart.
 #
 # Install (the daemon excludes its own namespace from workload metrics):
-#   helm install kerneleye oci://ghcr.io/25-26j-434/charts/kerneleye -n ebpf-telemetry --create-namespace
+#   helm install kerneleye oci://ghcr.io/kernel-eye/charts/kerneleye -n ebpf-telemetry --create-namespace
 
 # Kubernetes cluster DNS domain (used to build in-cluster Service addresses).
 clusterDomain: cluster.local
@@ -17,7 +17,7 @@ imagePullSecrets: []
 # ---------------------------------------------------------------------------
 daemon:
   image:
-    repository: ghcr.io/25-26j-434/kerneleye-daemon
+    repository: ghcr.io/kernel-eye/kerneleye-daemon
     # Defaults to the chart appVersion.
     tag: ""
     pullPolicy: IfNotPresent
@@ -95,7 +95,7 @@ ui:
   enabled: true
   replicas: 1
   image:
-    repository: ghcr.io/25-26j-434/kerneleye-ui
+    repository: ghcr.io/kernel-eye/kerneleye-ui
     tag: ""
     pullPolicy: IfNotPresent
 
