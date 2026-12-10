@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom';
 import { FiActivity, FiArrowRight, FiGrid, FiPackage, FiShare2, FiShuffle, FiTrendingUp } from 'react-icons/fi';
-import { KernelEyeCanvas } from '../components/KernelEyeCanvas';
+import { KernelEye } from '../components/KernelEye';
 import { useMetrics } from '../hooks/useMetrics';
 import { useClusterInfo } from '../hooks/useClusterInfo';
 import { getLastMessageAt, getNodeSnapshots, useTelemetryVersion } from '../lib/telemetry';
@@ -43,7 +43,7 @@ export function Landing() {
                             <Link to="/topology" className="kl-btn">View topology</Link>
                         </div>
                     </div>
-                    <KernelEyeCanvas pods={cluster.totalPods} />
+                    <KernelEye className="kl-eye" />
                 </section>
 
                 <section className="kl-live" aria-label="Live cluster figures">
